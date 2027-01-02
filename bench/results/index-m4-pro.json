@@ -1,0 +1,56 @@
+{
+  "positions": 50,
+  "same_bytes": true,
+  "runs": [
+    {
+      "run": 1,
+      "index": "reuse",
+      "cpu_ms_per_request": 0.9554
+    },
+    {
+      "run": 1,
+      "index": "invalidate",
+      "cpu_ms_per_request": 1.303
+    },
+    {
+      "run": 2,
+      "index": "invalidate",
+      "cpu_ms_per_request": 1.1906
+    },
+    {
+      "run": 2,
+      "index": "reuse",
+      "cpu_ms_per_request": 0.8431
+    },
+    {
+      "run": 3,
+      "index": "reuse",
+      "cpu_ms_per_request": 0.8528
+    },
+    {
+      "run": 3,
+      "index": "invalidate",
+      "cpu_ms_per_request": 1.2294
+    },
+    {
+      "run": 4,
+      "index": "invalidate",
+      "cpu_ms_per_request": 1.2605
+    },
+    {
+      "run": 4,
+      "index": "reuse",
+      "cpu_ms_per_request": 0.8304
+    },
+    {
+      "run": 5,
+      "index": "reuse",
+      "cpu_ms_per_request": 0.851
+    },
+    {
+      "run": 5,
+      "index": "invalidate",
+      "cpu_ms_per_request": 1.2154
+    }
+  ]
+}

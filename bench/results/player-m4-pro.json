@@ -1,0 +1,71 @@
+{
+  "chromium": "161.0.8219.4",
+  "runs": [
+    {
+      "idle": {
+        "wall_s": 15.003,
+        "cpu_ms": 38.669,
+        "core_pct": 0.2578,
+        "rss_median_MB": 4.37,
+        "rss_max_MB": 4.39,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "playback": {
+        "wall_s": 30.004,
+        "cpu_ms": 97.825,
+        "core_pct": 0.326,
+        "rss_median_MB": 9.67,
+        "rss_max_MB": 9.88,
+        "segments": 27,
+        "played_s": 29.86,
+        "buffered_ahead_s": 186.71,
+        "height": 720
+      }
+    },
+    {
+      "idle": {
+        "wall_s": 15.001,
+        "cpu_ms": 38.793,
+        "core_pct": 0.2586,
+        "rss_median_MB": 4.31,
+        "rss_max_MB": 4.33,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "playback": {
+        "wall_s": 30.0,
+        "cpu_ms": 104.207,
+        "core_pct": 0.3474,
+        "rss_median_MB": 9.85,
+        "rss_max_MB": 10.04,
+        "segments": 27,
+        "played_s": 29.93,
+        "buffered_ahead_s": 186.65,
+        "height": 720
+      }
+    },
+    {
+      "idle": {
+        "wall_s": 15.005,
+        "cpu_ms": 35.133,
+        "core_pct": 0.2341,
+        "rss_median_MB": 4.33,
+        "rss_max_MB": 4.34,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "playback": {
+        "wall_s": 30.004,
+        "cpu_ms": 94.567,
+        "core_pct": 0.3152,
+        "rss_median_MB": 10.17,
+        "rss_max_MB": 10.26,
+        "segments": 27,
+        "played_s": 29.93,
+        "buffered_ahead_s": 186.64,
+        "height": 720
+      }
+    }
+  ]
+}

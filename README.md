@@ -2,26 +2,110 @@
 
 <img src="docs/hero.png" alt="Bloodyfin, in dripping red letters over a sea of blood cut by a shark fin with a play button" width="100%">
 
-### Video that doesn't clot.
+### A video server for small machines and unreliable connections
 
-A private video server written in [Blood](https://blood-lang.org).<br>
-About a second from tap to picture on good Wi-Fi. Through tunnels, dead Wi-Fi and 0.45 Mb/s, without a stop.
+Written in [Blood](https://blood-lang.org). Watch your own videos in a browser.
 
-[Get started](#get-started) · [On your phone](#on-your-phone) · [Against Jellyfin](#against-jellyfin) · [Bad networks](#bad-networks) · [Contributing](CONTRIBUTING.md)
+[Get started](#get-started) · [CPU and RAM](#against-jellyfin) · [How Blood handles video](#how-blood-handles-video) · [Bad networks](#bad-networks) · [On your phone](#on-your-phone)
 
 </div>
 
-Point it at a folder of films and open the page on your phone. Bloodyfin cuts each film into short pieces as you watch, straight from the file, and picks the quality of every piece. Nothing is converted while you wait, because the smaller copies were made beforehand.
+Bloodyfin runs on a home server and reads the same media folder you can use with Jellyfin. Point it at a compatible MP4 and it can serve the original straight away. If your connection often slows down, run `prepare` once. The browser can then switch to a smaller copy without asking the server to encode video while you watch.
 
-<img src="docs/screens.png" alt="The player on a computer and on an iPhone, with a red fractal playing" width="100%">
+**Already running Jellyfin?** Try Bloodyfin alongside it with the same files. It's a separate, single-user server. Running both adds memory use. The numbers below compare what each server costs on its own.
 
-- **Starts at once, and stays on.** Up to three minutes ready ahead. A connection that goes silent is dropped and picked up where it was.
-- **Every size, from 144 to 1440 lines.** Made with Intel, Apple or plain CPU encoding, frame by frame in step with the original.
-- **Smaller, with proof.** `--compact` looks for the smallest HEVC copy that still reaches the quality score you ask for.
-- **Opens what browsers can't.** `prepare` makes copies any browser can play of MKV, AVI, HEVC, AV1 and 10-bit films.
-- **Knows what comes next.** Seasons, episode names and a picture of each, what you have seen, and the next episode by itself. After three in a row it asks if you are still there.
-- **Works on a plane.** Save a film in any size and watch it with no connection.
-- **Keeps to itself.** It only answers on its own computer and has no accounts. Playback figures go to your own server's log, without titles. It never writes to your originals.
+## Against Jellyfin
+
+On an **Intel N150 mini PC**, serving five minutes of a 720p original took **0.08 seconds of CPU time** in Bloodyfin and **1.35–1.45 seconds** in Jellyfin 12.4. That's about **94% less CPU time in this test**. Neither server transcoded. The native Bloodyfin service delivered video segments. Jellyfin ran in Docker and delivered byte ranges covering roughly the same playback time. The requests and byte counts differed.
+
+### What the web player uses
+
+On an **Apple M4 Pro**, Bloodyfin used **9.85 MB of server RAM** while Chromium played a 720p video. The server spent **98 ms of CPU time** in the first 30 seconds, including the work of loading ahead. The browser ran separately.
+
+| Bloodyfin server | Median RAM (RSS) | Average share of one core |
+| --- | ---: | ---: |
+| Fresh server at idle, 15 s | 4.33 MB | 0.26% |
+| Web player streaming, 30 s | 9.85 MB | 0.33% |
+
+These are medians from [three real playback runs](bench/README.md#what-does-the-web-player-use) with a ten-minute synthetic file. The player requested segments and built up about three minutes of video ahead of playback. Longer videos and more cached indexes can use more RAM.
+
+### Sending the same bytes
+
+To compare identical requests, we tested direct file delivery on an **Apple M4 Pro** with both servers running natively. Each sent the same 30 MiB of a synthetic 720p file over 30 seconds. We checked every byte. These are medians from three runs, with one client and one file in the library.
+
+| Server process | Bloodyfin | Jellyfin 12.4 |
+| --- | ---: | ---: |
+| RAM at idle (RSS) | **6.70 MB** | 405.91 MB |
+| RAM while serving (RSS) | **7.21 MB** | 408.75 MB |
+| CPU time, 15 s idle | 27.7 ms | **6.1 ms** |
+| CPU time, 30 s serving | **110 ms** | 716 ms |
+| Average share of one core at idle | 0.18% | **0.04%** |
+| Average share of one core while serving | **0.37%** | 2.39% |
+
+Jellyfin used less CPU at idle. Bloodyfin used less RAM in both states and less CPU while sending the file. These are whole-process readings for direct HTTP range requests. The usual Bloodyfin player requests segments and uses additional memory for the index. Your library size, hardware and clients matter. [Run both tests or inspect the raw readings](bench/README.md).
+
+## How Blood handles video
+
+Blood compiles the server to a native executable. The JavaScript player runs in your browser. The server has two ways to send video.
+
+- **Direct playback.** For an HTTP range request, [`send_file`](server.blood) calls Blood's `std.sys.Net.sendfile` to send just the requested bytes from the file to the socket, up to 256 KiB per call. This is the path measured on the Mac above.
+- **Adaptive playback.** [`piece_of`](server.blood) keeps recently used MP4 indexes in memory. [`mp4.cut`](mp4.blood) uses the index to find a keyframe and read the ranges needed for the next segment. A change in file size or modification time makes the server reload the index.
+
+How much does reusing the index help? We requested the **same 50 segments** from the same Blood binary. Forcing it to reload the index took **1.23 ms of CPU per segment**. Reusing the index took **0.85 ms**, about **31% less**. [The test](bench/README.md#what-does-the-mp4-index-save) isolates an implementation choice. A comparison between two different servers can't tell us how much the language alone saves.
+
+### When smaller copies pay off
+
+On the Intel N150, both servers used the same FFmpeg and Intel hardware encoder for the 540p test. Preparing a copy moves work to a time you choose.
+
+| Five minutes of video on the N150 | Bloodyfin | Jellyfin 12.4 |
+| --- | ---: | ---: |
+| Original 720p, CPU time | 0.08 s | 1.35–1.45 s |
+| 540p, CPU time to encode | 35.6–36.9 s once | 40.4–43.1 s per live conversion |
+| 540p, CPU time to serve an existing copy | 0.03 s | Not measured |
+| First complete 540p segment on loopback | 1–4 ms, prepared | 745–864 ms, live |
+| Anonymous memory **after the full test** | 17 MB | 123–126 MB |
+
+Preparing three sizes cost 60–63 seconds of CPU for five minutes of video. For a single viewing, live conversion can be cheaper. Three extra sizes for one 24-minute episode took about 230 MB of disk. Jellyfin can also serve versions you prepare in advance.
+
+The N150 test ran twice with one viewer. It compared similar playback time using different requests. The memory reading excludes file cache and tells you what remained after the test. It isn't peak RAM. [See the method and limits](bench/README.md#how-much-work-moves-to-preparation).
+
+## Bad networks
+
+The browser loads video ahead and can switch quality at the next segment. In one Chromium test, the connection ran at 40 Mb/s for eight seconds, went silent for **30 seconds**, then recovered. Both players had the same 1080p source. Bloodyfin also had a prepared 720p copy available.
+
+| Player | Most video buffered before the cut | Time stalled |
+| --- | ---: | ---: |
+| Bloodyfin, automatic quality | 44.97 s | **0 s** |
+| Jellyfin, default settings | 14.25 s | 16.3 s |
+| Jellyfin, manually capped at 4 Mb/s | 27.08 s | 3.5 s |
+
+Bloodyfin switched from 1080p to 720p and back. The buffer already held more than 30 seconds when the connection dropped. If the connection drops before it can load enough, playback can still stop. [One simulated run per setting, with playback samples](bench/README.md#what-happens-during-a-dropout).
+
+<details>
+<summary>Slow links, tunnels and switching from Wi-Fi to mobile data</summary>
+
+From tapping a film to moving pictures, then 45 seconds of watching. A stop is the film's clock standing still for more than 0.35 s. Each row is the range over six browser setups on a busy Mac, with a synthetic 720p film and a simulated network:
+
+| Network | Start | Stops |
+| --- | ---: | ---: |
+| 40 Mb/s | 0.6 to 1.3 s | 0 |
+| 1.2 and 0.8 Mb/s | 2.1 to 3.1 s | 0 |
+| 0.45 Mb/s | 2.7 to 4.2 s | 0 |
+| Swinging between 0.7 and 10 Mb/s | | 0 |
+| Tunnel: 14 s of silence, 8 s at 3 Mb/s, then 6 s with no network | | 0 |
+| Wi-Fi to 5G, old connections dead for 9 s | | 0 |
+
+The setups are the engines of Safari 27.2 (iPhone 15 profile), Firefox 162 and Chromium 161 (computer and Pixel 7 profile), and Chrome 159 and Brave 159. None of them is a physical phone. Safari before 17.1 plays whole files instead of pieces. [Requirements](docs/REQUIREMENTS.md) lists every promise, how it was tested and what has not been.
+
+</details>
+
+## Is it a fit for your library?
+
+Bloodyfin works well for one person watching in a browser. It reads episode names from local files, remembers your place in each browser and lets you save videos for offline playback. It leaves your originals alone.
+
+Keep Jellyfin if you need TV apps, Chromecast, shared progress across devices, multiple profiles, subtitles or audio track selection. Bloodyfin has no built-in accounts. Keep it private.
+
+<img src="docs/screens.png" alt="The player on a computer and an iPhone showing a red fractal" width="100%">
 
 ## Get started
 
@@ -65,42 +149,6 @@ The server only answers on its own computer. [Tailscale](https://tailscale.com) 
 
 [Watching on an iPhone](docs/IPHONE.md) covers saving films for a trip, what iOS does not allow and what to do when it fails. [Deployment](docs/DEPLOYMENT.md) keeps the server running on Linux and prepares new films every hour.
 
-## Against Jellyfin
-
-[Jellyfin](https://github.com/jellyfin/jellyfin) is a whole media centre. Bloodyfin does one thing, playing your films in a browser. The same film on the same small machine:
-
-<img src="docs/duel.png" alt="Five minutes of the same film. Processor at original quality: Bloodyfin 0.08 seconds, Jellyfin 1.35 to 1.45. Processor at 540 lines: Bloodyfin 35.6 to 36.9 seconds once, beforehand, Jellyfin 40.4 to 43.1 every time you watch. Wait for the first piece at 540 lines: 1 to 4 against 745 to 864 milliseconds. Memory: 17 against 123 to 126 MB" width="100%">
-
-**Measured with the same encoder.** For these numbers both used the same ffmpeg and the same Intel encoder, and it costs them about the same. Bloodyfin does it once, before you press play, and then serving those five minutes takes 0.03 seconds of processor. So:
-
-- Watched **once** at 540 lines, it is a draw. If you also make 360 and 240 lines, those five minutes cost 60 to 63 seconds and Jellyfin spends less.
-- From the **second** time on, Bloodyfin spends less, because Jellyfin converts again.
-- The wait comes back every time Jellyfin has to start converting, as when you press play or jump far.
-- The price is disk: about 230 MB for three sizes of a 24-minute episode, made in some three and a half minutes.
-
-Jellyfin can also use smaller versions you make yourself, and then it would not convert either.
-
-**How it was measured.** Twice, with [`bench/jellyfin.py`](bench/jellyfin.py): one 720p episode, one viewer, Jellyfin 12.4 in a clean container with Intel encoding on. The wait is the time to receive the first whole piece on the same computer, so your network and the player come on top. Memory is what each server holds after the test, without the disk cache or the converter. Picture quality and several viewers at once were not compared.
-
-| | Bloodyfin | Jellyfin |
-| --- | --- | --- |
-| Smaller sizes | Made beforehand | Made while you watch |
-| Disk for smaller sizes | Yes, for as long as you keep them | Only a temporary cache |
-| A film you have just added | The original, if a browser can play it, until you run `prepare` | Any size, right away |
-| Changing quality | At the next piece, without a stop | Starts a new conversion |
-| Watching offline | In the browser | In some of its apps |
-| Apps for TV, consoles and Chromecast | No | **Yes** |
-| Seasons, seen episodes and the next one by itself | Yes | Yes |
-| Going on from another device | No, each one keeps its own place | **Yes** |
-| Users, profiles and parental control | No | **Yes** |
-| Posters and descriptions from the internet | No, a picture from the film itself | **Yes** |
-| Subtitles and choice of audio track | No | **Yes** |
-| Music, photos, books and live TV | No | **Yes** |
-| HDR to normal colours | No | **Yes** |
-| Age | New | Years of work by a large community |
-
-**Choose Jellyfin** for a living room, a family or a large collection. **Choose Bloodyfin** for your own films on your own phone, from a machine that should barely notice. They can share the same folder.
-
 ## Series
 
 Files called `Show - S01E02.mp4` become a series. If there are `.nfo` files beside them, as Jellyfin and Kodi keep, Bloodyfin takes names from there: `tvshow.nfo` for the show, `season.nfo` for the season and one with the video's name for the episode. It looks nothing up on the internet. `bloodyfin prepare` takes a picture of each video from the video itself.
@@ -131,21 +179,6 @@ Every frame of a copy keeps its exact time, and every keyframe of the original i
 A copy that would save less than 15% is not made. To try another quality, use an empty folder: what is already made stays as it is. If your ffmpeg has no VMAF, it uses SSIM, a rougher guide.
 
 Compact copies save data while you watch, not disk. **Keep the originals:** a film whose original is gone disappears from the library, even if its copies are there.
-
-## Bad networks
-
-From tapping a film to moving pictures, then 45 seconds of watching. A stop is the film's clock standing still for more than 0.35 s. Each row is the range over six browser setups on a busy Mac, with a synthetic 720p film and a simulated network:
-
-| Network | Start | Stops |
-| --- | ---: | ---: |
-| 40 Mb/s | 0.6 to 1.3 s | 0 |
-| 1.2 and 0.8 Mb/s | 2.1 to 3.1 s | 0 |
-| 0.45 Mb/s | 2.7 to 4.2 s | 0 |
-| Swinging between 0.7 and 10 Mb/s | | 0 |
-| Tunnel: 14 s of silence, 8 s at 3 Mb/s, then 6 s with no network | | 0 |
-| Wi-Fi to 5G, old connections dead for 9 s | | 0 |
-
-The setups are the engines of Safari 27.2 (iPhone 15 profile), Firefox 162 and Chromium 161 (computer and Pixel 7 profile), and Chrome 159 and Brave 159. None of them is a physical phone. Safari before 17.1 plays whole files instead of pieces. [Requirements](docs/REQUIREMENTS.md) lists every promise, how it was tested and what has not been.
 
 ## Inside
 

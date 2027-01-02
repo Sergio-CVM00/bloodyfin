@@ -1,0 +1,138 @@
+{
+  "jellyfin": "12.4.0",
+  "range_bytes": 1048576,
+  "runs": [
+    {
+      "run": 1,
+      "server": "Bloodyfin",
+      "idle": {
+        "wall_s": 15.005,
+        "cpu_ms": 21.4,
+        "core_pct": 0.1426,
+        "rss_median_MB": 6.39,
+        "rss_max_MB": 6.39,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "direct": {
+        "wall_s": 30.001,
+        "cpu_ms": 86.091,
+        "core_pct": 0.287,
+        "rss_median_MB": 6.73,
+        "rss_max_MB": 6.73,
+        "requests": 30,
+        "range_median_ms": 1.813
+      }
+    },
+    {
+      "run": 1,
+      "server": "Jellyfin",
+      "idle": {
+        "wall_s": 15.005,
+        "cpu_ms": 5.401,
+        "core_pct": 0.036,
+        "rss_median_MB": 405.91,
+        "rss_max_MB": 405.95,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "direct": {
+        "wall_s": 30.005,
+        "cpu_ms": 1618.261,
+        "core_pct": 5.3933,
+        "rss_median_MB": 408.75,
+        "rss_max_MB": 410.63,
+        "requests": 30,
+        "range_median_ms": 9.082
+      }
+    },
+    {
+      "run": 2,
+      "server": "Jellyfin",
+      "idle": {
+        "wall_s": 15.005,
+        "cpu_ms": 6.209,
+        "core_pct": 0.0414,
+        "rss_median_MB": 410.63,
+        "rss_max_MB": 410.65,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "direct": {
+        "wall_s": 30.005,
+        "cpu_ms": 716.45,
+        "core_pct": 2.3878,
+        "rss_median_MB": 411.43,
+        "rss_max_MB": 412.12,
+        "requests": 30,
+        "range_median_ms": 11.887
+      }
+    },
+    {
+      "run": 2,
+      "server": "Bloodyfin",
+      "idle": {
+        "wall_s": 15.005,
+        "cpu_ms": 27.666,
+        "core_pct": 0.1844,
+        "rss_median_MB": 6.7,
+        "rss_max_MB": 6.7,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "direct": {
+        "wall_s": 30.005,
+        "cpu_ms": 110.426,
+        "core_pct": 0.368,
+        "rss_median_MB": 7.21,
+        "rss_max_MB": 7.21,
+        "requests": 30,
+        "range_median_ms": 3.458
+      }
+    },
+    {
+      "run": 3,
+      "server": "Bloodyfin",
+      "idle": {
+        "wall_s": 15.003,
+        "cpu_ms": 27.971,
+        "core_pct": 0.1864,
+        "rss_median_MB": 7.18,
+        "rss_max_MB": 7.21,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "direct": {
+        "wall_s": 30.005,
+        "cpu_ms": 116.67,
+        "core_pct": 0.3888,
+        "rss_median_MB": 7.21,
+        "rss_max_MB": 7.73,
+        "requests": 30,
+        "range_median_ms": 3.638
+      }
+    },
+    {
+      "run": 3,
+      "server": "Jellyfin",
+      "idle": {
+        "wall_s": 15.005,
+        "cpu_ms": 6.08,
+        "core_pct": 0.0405,
+        "rss_median_MB": 404.52,
+        "rss_max_MB": 404.55,
+        "requests": 0,
+        "range_median_ms": null
+      },
+      "direct": {
+        "wall_s": 30.005,
+        "cpu_ms": 522.894,
+        "core_pct": 1.7427,
+        "rss_median_MB": 404.09,
+        "rss_max_MB": 404.75,
+        "requests": 30,
+        "range_median_ms": 13.367
+      }
+    }
+  ]
+}

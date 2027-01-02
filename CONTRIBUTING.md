@@ -4,7 +4,7 @@ Bloodyfin does one thing: it plays your own films in a browser, from a machine t
 
 ## Report a problem
 
-Look through the [open issues](https://github.com/Sergio-CVM00/bloodyfin-server/issues) first. Then tell us:
+Look through the [open issues](https://github.com/Sergio-CVM00/bloodyfin/issues) first. Then tell us:
 
 - What you did, what you expected and what happened.
 - The commit (`git rev-parse --short HEAD`), `blood --version` and your system.
@@ -13,7 +13,7 @@ Look through the [open issues](https://github.com/Sergio-CVM00/bloodyfin-server/
 
 Remove private addresses, logins and film titles before you post. Do not attach films. If `tests/make-media.sh` can be changed to make one that fails the same way, that helps most.
 
-**Security problems** do not go in an issue. Use [Report a vulnerability](https://github.com/Sergio-CVM00/bloodyfin-server/security/advisories/new), which only the maintainer can read.
+**Security problems** do not go in an issue. Use [Report a vulnerability](https://github.com/Sergio-CVM00/bloodyfin/security/advisories/new), which only the maintainer can read.
 
 ## Where help is needed
 

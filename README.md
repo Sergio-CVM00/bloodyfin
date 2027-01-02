@@ -35,8 +35,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 Then build Bloodyfin and point it at your films. Run it from this folder, because it reads the player from `web/`.
 
 ```sh
-git clone https://github.com/Sergio-CVM00/bloodyfin-server
-cd bloodyfin-server
+git clone https://github.com/Sergio-CVM00/bloodyfin
+cd bloodyfin
 blood build --release -o bloodyfin
 
 ./bloodyfin prepare ~/Movies renditions     # optional: 720, 540, 360 and 240 lines

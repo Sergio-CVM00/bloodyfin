@@ -1,0 +1,285 @@
+namespace bloodyfin.server
+
+const MAX_HEAD: u64 = 16384
+const HEAD_TIMEOUT_NS: i64 = 5000000000
+const SEND_CHUNK: u64 = 262144
+/// Parsed indexes kept in memory. One takes about 40 bytes per sample, 4 MB for a 24-minute episode.
+const MAX_FILMS: u64 = 12
+const MAX_KEPT_SAMPLES: u64 = 2000000
+
+/// A parsed file, good for as long as its size and modification time stay the same.
+struct Film { path: str, size: u64, mtime: std.time.Timestamp, used: u64, movie: bloodyfin.mp4.Movie }
+
+/// A file of the web page, read once at startup.
+pub struct Asset { path: str, kind: str, cache: str, body: Vec<u8> }
+
+/// What every worker shares.
+pub struct State {
+    root: str,
+    renditions: str,
+    assets: Vec<Asset>,
+    shelf: std.sync.Mutex<Vec<bloodyfin.library.Entry>>,
+    films: std.sync.Mutex<Vec<Film>>,
+    /// Held while an index is read: many viewers of one film cost one read, and memory stays bounded.
+    reading: std.sync.Mutex<bool>,
+}
+
+pub fn open_state(root: str, renditions: str) -> State needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let assets: Vec<Asset> = []
+    for (path, file, kind) in [
+        ("/", "web/index.html", "text/html; charset=utf-8"),
+        ("/sw.js", "web/sw.js", "application/javascript; charset=utf-8"),
+        ("/manifest.webmanifest", "web/manifest.webmanifest", "application/manifest+json"),
+        ("/icon.png", "web/icon.png", "image/png"),
+    ] {
+        let cache = if path == "/icon.png" { "max-age=86400" } else { "no-cache" }
+        assets.push(Asset { path: path.clone(), kind: kind.clone(), cache: cache.clone(), body: std.sys.Fs.read(file)? })
+    }
+    let entries = bloodyfin.library.scan(root, renditions)?
+    State {
+        root: root.clone(),
+        renditions: renditions.clone(),
+        assets,
+        shelf: std.sync.Mutex.new(move entries),
+        films: std.sync.Mutex.new([]),
+        reading: std.sync.Mutex.new(false),
+    }
+}
+
+pub fn close_state(move state: State) {
+    let State { shelf, films, reading, .. } = move state
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    let _ = std.sync.Mutex.into_inner(move films)
+    let _ = std.sync.Mutex.into_inner(move reading)
+}
+
+/// Reads up to the blank line that ends a request head. `.None` when the peer closed first or
+/// sent more than `MAX_HEAD` bytes.
+fn read_head(conn: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < MAX_HEAD {
+        if std.sys.Net.recv(conn, mut buf)? == 0 { return .None }
+        let text = buf.to_str()?
+        let end = text.find("\r\n\r\n") ?? std.u64.MAX
+        if end != std.u64.MAX { return .Some(text[0..end].clone()) }
+    }
+    .None
+}
+
+fn reply(conn: std.os.Fd, status: str, content_type: str, extra: str, body: [u8], with_body: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(conn, bloodyfin.http.response_head(status, content_type, body.len(), extra))?
+    if with_body { std.sys.Net.send(conn, body)? }
+}
+
+fn reply_error(conn: std.os.Fd, status: str, extra: str, with_body: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    reply(conn, status, "text/plain; charset=utf-8", extra, "$status\n", with_body)?
+}
+
+/// Opens a listed file only while it is still the regular file the scan saw: neither the leaf nor
+/// a parent directory may have become a symbolic link.
+fn open_media(path: str) -> Option<std.os.Fd> from {} needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.resolve(path)? != path { return .None }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?.kind != .File {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        .Some(move fd)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn send_file(conn: std.os.Fd, file: std.os.Fd, first: u64, count: u64) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let at = first
+    let left = count
+    while left > 0 {
+        let sent = std.sys.Net.sendfile(conn, file, at, std.num.min(left, SEND_CHUNK))?
+        if sent == 0 { return }
+        at = at + sent
+        left = left - sent
+    }
+}
+
+fn serve_media(conn: std.os.Fd, req: bloodyfin.http.Request, path: str, kind: str, cache: str, with_body: bool) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(file) = open_media(path) else { return reply_error(conn, "404 Not Found", "", with_body)? }
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    // No validators are sent, so an `If-Range` can never match and asks for the whole file.
+    let wanted: bloodyfin.http.Selection = if req.range is .Some(r) && !req.if_range {
+        bloodyfin.http.select_range(r, size)
+    } else { .Whole }
+    match wanted {
+        .Whole => {
+            std.sys.Net.send(conn, bloodyfin.http.response_head("200 OK", kind, size, "Accept-Ranges: bytes\r\n$cache"))?
+            if with_body { send_file(conn, file, 0, size)? }
+        },
+        .Part { first, last } => {
+            let count = last - first + 1
+            let extra = "Accept-Ranges: bytes\r\n${cache}Content-Range: bytes $first-$last/$size\r\n"
+            std.sys.Net.send(conn, bloodyfin.http.response_head("206 Partial Content", kind, count, extra))?
+            if with_body { send_file(conn, file, first, count)? }
+        },
+        .Unsatisfiable => reply_error(conn, "416 Range Not Satisfiable", "Accept-Ranges: bytes\r\nContent-Range: bytes */$size\r\n", with_body)?,
+    }
+}
+
+/// The piece of an open file that covers `at_ms`, from the index in memory when it is there.
+fn piece_of(state: State, path: str, file: std.os.Fd, at_ms: u64) -> bloodyfin.mp4.Piece needs { std.sys.Fs } fails { bloodyfin.mp4.Unsupported, std.sys.IoError } {
+    let seen = std.sys.Fs.stat_fd(file)?
+    if kept_piece(state, path, seen, at_ms)? is .Some(piece) { return piece }
+    state.reading.with { mut busy =>
+        busy = true
+        // Another viewer may have read it while this one waited.
+        if kept_piece(state, path, seen, at_ms)? is .Some(piece) { return piece }
+        let movie = bloodyfin.mp4.load(file)?
+        let piece = bloodyfin.mp4.cut(movie, at_ms)?
+        state.films.with { mut films =>
+            for i in 0..films.len() { if films[i].path == path { films[i].used = 0 } }
+            films.push(Film { path: path.clone(), size: seen.len, mtime: seen.modified, used: newest(films) + 1, movie: move movie })
+            while films.len() > MAX_FILMS || (films.len() > 1 && kept_samples(films) > MAX_KEPT_SAMPLES) {
+                let oldest: u64 = 0
+                for i in 0..films.len() { if films[i].used < films[oldest].used { oldest = i } }
+                if (try films.remove(oldest)).is_err() { break }
+            }
+        }
+        piece
+    }
+}
+
+fn kept_piece(state: State, path: str, seen: std.sys.Stat, at_ms: u64) -> Option<bloodyfin.mp4.Piece> fails { bloodyfin.mp4.Unsupported } {
+    state.films.with { mut films =>
+        for i in 0..films.len() {
+            if films[i].path != path || films[i].size != seen.len || films[i].mtime != seen.modified { continue }
+            films[i].used = newest(films) + 1
+            return .Some(bloodyfin.mp4.cut(films[i].movie, at_ms)?)
+        }
+        .None
+    }
+}
+
+fn newest(films: Vec<Film>) -> u64 {
+    let used: u64 = 0
+    for f in films { used = std.num.max(used, f.used) }
+    used
+}
+
+fn kept_samples(films: Vec<Film>) -> u64 {
+    let sum: u64 = 0
+    for f in films { sum = sum + bloodyfin.mp4.sample_count(f.movie) }
+    sum
+}
+
+/// Sends the piece of `path` that covers `at_ms` as fragmented MP4, so a player needs neither the
+/// file's whole index nor its container layout to start or seek.
+fn serve_piece(conn: std.os.Fd, state: State, path: str, at_ms: u64, with_body: bool) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(file) = open_media(path) else { return reply_error(conn, "404 Not Found", "", with_body)? }
+    defer std.sys.Fs.close_quiet(move file)
+    try {
+        let piece = piece_of(state, path, file, at_ms)?
+        let next = if piece.next_ms is .Some(ms) { "X-Next: $ms\r\n" } else { "" }
+        let extra = "Cache-Control: no-store\r\nX-Duration: ${piece.duration_ms}\r\nX-Start: ${piece.start_ms}\r\n$next"
+        let out = std.bytes.Bytes.new()
+        out.push_str(bloodyfin.http.response_head("200 OK", piece.kind, piece.length, extra))
+        if with_body {
+            out.push_bytes(piece.init)
+            for chunk in piece.chunks {
+                bloodyfin.mp4.push_chunk(mut out, file, chunk)?
+                // Small chunks share a send. The first goes out at once: it is what starts the picture.
+                std.sys.Net.send(conn, out)?
+                out.clear()
+            }
+        } else { std.sys.Net.send(conn, out)? }
+    } catch {
+        bloodyfin.mp4.Unsupported { .. } => reply_error(conn, "415 Unsupported Media Type", "", with_body)?,
+        _ => ?,
+    }
+}
+
+fn respond(conn: std.os.Fd, req: bloodyfin.http.Request, state: State) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let with_body = req.method != "HEAD"
+    if with_body && req.method != "GET" { return reply_error(conn, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", true)? }
+    if !bloodyfin.http.allows(req, "", "") {
+        let config = try { std.sys.Fs.read("viewer.txt")?.to_str()? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return reply_error(conn, "403 Forbidden", "", with_body)?,
+        }
+        let fields = config.trim().split("\n")
+        if fields.len() != 2 || !bloodyfin.http.allows(req, fields[0], fields[1]) {
+            return reply_error(conn, "403 Forbidden", "", with_body)?
+        }
+    }
+    for asset in state.assets {
+        if req.path == asset.path { return reply(conn, "200 OK", asset.kind, "Cache-Control: ${asset.cache}\r\n", asset.body, with_body)? }
+    }
+    if req.path == "/api/library" {
+        let fresh = try { bloodyfin.library.scan(state.root, state.renditions)? } catch {
+            std.sys.IoError { .. } => return reply_error(conn, "500 Internal Server Error", "", with_body)?,
+        }
+        let json = bloodyfin.library.to_json(fresh)
+        state.shelf.with { mut entries => entries = move fresh }
+        return reply(conn, "200 OK", "application/json", "Cache-Control: no-store\r\n", json, with_body)?
+    }
+    let parts = req.path.split("/")
+    // `/media/{id}` alone stays valid for the original.
+    if parts[1] == "media" && (parts.len() == 3 || parts.len() == 4) {
+        let name = if parts.len() == 4 { parts[3].clone() } else { "original" }
+        let id = parts[2].clone()
+        let path = state.shelf.with { mut entries => bloodyfin.library.path_of(entries, id, name) }
+        if path is .Some(p) { return serve_media(conn, req, p, "video/mp4", "", with_body)? }
+    }
+    if parts[1] == "still" && parts.len() == 3 {
+        let id = parts[2].clone()
+        let path = state.shelf.with { mut entries => bloodyfin.library.still_of(entries, id) }
+        if path is .Some(p) { return serve_media(conn, req, p, "image/jpeg", "Cache-Control: private, max-age=86400\r\n", with_body)? }
+    }
+    if parts[1] == "stream" && parts.len() == 5 {
+        let at_ms = std.num.parse_u64(parts[4]) ?? return reply_error(conn, "400 Bad Request", "", with_body)?
+        let id = parts[2].clone()
+        let name = parts[3].clone()
+        let path = state.shelf.with { mut entries => bloodyfin.library.path_of(entries, id, name) }
+        if path is .Some(p) { return serve_piece(conn, state, p, at_ms, with_body)? }
+    }
+    if parts[1] == "report" {
+        let names = ["phone", "start_ms", "played_ms", "stalls", "stalled_ms", "kbps", "pieces", "reduced"]
+        if parts.len() != names.len() + 2 { return reply_error(conn, "400 Bad Request", "", with_body)? }
+        let line = "bloodyfin: playback"
+        for i in 0..names.len() {
+            let n = std.num.parse_u64(parts[i + 2]) ?? return reply_error(conn, "400 Bad Request", "", with_body)?
+            line.push(" ${names[i]}=$n")
+        }
+        std.sys.Stdio.eprintln(line)
+        return reply(conn, "200 OK", "text/plain; charset=utf-8", "Cache-Control: no-store\r\n", "", with_body)?
+    }
+    reply_error(conn, "404 Not Found", "", with_body)?
+}
+
+/// Answers one request on `conn` and closes it.
+pub fn handle(move conn: std.os.Fd, state: State) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move conn)
+    try {
+        let head = with_timeout(std.time.Duration { ns: HEAD_TIMEOUT_NS }) { read_head(conn)? }
+        let .Some(text) = head else { return false }
+        let req = bloodyfin.http.parse_request(text)?
+        respond(conn, req, state)?
+        true
+    } catch {
+        bloodyfin.http.BadRequest { .. } | std.Malformed { .. } => try {
+            reply_error(conn, "400 Bad Request", "", true)?
+            true
+        } catch { std.sys.IoError { .. } => false },
+        // The browser closes streams it no longer needs, on every seek.
+        std.sys.IoError { .. } | std.tasks.Timeout { .. } => false,
+    }
+}
+
+/// Serves connections from `listener` for ever on `workers` parallel tasks.
+pub fn serve(listener: std.os.Fd, state: State, workers: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded(workers, workers) { _ =>
+        while true {
+            try { let _ = handle(std.sys.Net.accept(listener)?, state) } catch {
+                std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.Duration { ns: 50000000 }),
+            }
+        }
+        true
+    }
+}

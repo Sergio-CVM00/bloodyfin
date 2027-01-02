@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bloodyfin</title>
+<link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png"><meta name="theme-color" content="#131414">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#131414;color:#faf6ee;font:16px/1.45 system-ui,sans-serif;color-scheme:dark;--a:#ff5a52;--line:#353635;--soft:#b6b7b2;accent-color:var(--a);font-variant-numeric:tabular-nums}::selection{background:var(--a);color:black}
+body{padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}header,main{max-width:1460px;margin:auto;padding:0 max(4vw,env(safe-area-inset-right)) 0 max(4vw,env(safe-area-inset-left))}header,.row,.brand,.actions{display:flex;align-items:center;gap:12px}header,.row{justify-content:space-between}header{height:88px;border-bottom:1px solid var(--line)}.brand{font-size:24px;letter-spacing:-1px;font-weight:720}svg{color:var(--a)}
+main{display:grid;grid-template-columns:minmax(0,2.4fr) minmax(295px,1fr);gap:4vw;padding-top:38px;padding-bottom:50px}
+button,input,select,.open{background:transparent;color:inherit;font:inherit;border:1px solid #474847;border-radius:8px;min-height:46px;padding:10px 15px;cursor:pointer;font-size:15px;font-weight:550}button:hover,select:hover,.open:hover{background:#292a2a}button:disabled{opacity:.55;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,.open:focus-within{outline:3px solid var(--a);outline-offset:3px}
+.open{position:relative;overflow:hidden}.open input{position:absolute;inset:0;opacity:0;width:100%}#play{background:var(--a);color:#1d0504;border:0}#play:hover{background:#ff8a84}
+.stage{display:grid;place-items:center;aspect-ratio:16/9;background:#080909;overflow:hidden;border-radius:12px;position:relative}video{display:block;width:100%;height:100%;position:absolute;inset:0}#cover{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:24px;background:#0b0c0c;color:var(--soft)}#cover svg{margin:auto auto 18px;width:62px;height:62px}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,2.6vw,40px);line-height:1.15;letter-spacing:-.04em;margin:19px 0 9px;overflow-wrap:anywhere}h2{font-size:23px;letter-spacing:-.7px}small,#status,#info,#empty{color:var(--soft);font-size:14px}.actions{margin:22px 0 12px;flex-wrap:wrap}select{background:#131414;color:#faf6ee;height:46px}#quality{display:flex;align-items:center;gap:8px;color:var(--soft);font-size:14px}progress{width:100%;height:8px;display:block;margin:10px 0}#search{width:100%;margin:18px 0 10px;cursor:text}#season{width:100%;margin:0 0 10px}#upnext{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;text-align:center;padding:20px;background:#0b0c0cf0}#upnext strong{font-size:21px;line-height:1.2;overflow-wrap:anywhere}#upnext .row{justify-content:center}#upnext .now{background:var(--a);color:#1d0504;border:0}#list{max-height:68vh;overflow:auto;scrollbar-color:#555 transparent}#list button{width:100%;display:grid;grid-template-columns:30px 1fr;gap:9px;align-items:center;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:16px 8px;overflow-wrap:anywhere}#list button:focus-visible{outline-offset:-3px}#list small{display:block;margin-top:3px;font-weight:400}#list .pictured{grid-template-columns:112px 1fr;gap:12px;padding:10px 8px}#list .shot{position:relative;aspect-ratio:16/9;border-radius:5px;overflow:hidden;background:#080909}#list img{display:block;width:100%;height:100%;object-fit:cover}#list .seen img{opacity:.4}#list .shot b{position:absolute;left:0;bottom:0;height:3px;background:var(--a)}#list i{font:14px system-ui;font-style:normal;color:#999}#list [aria-current=true]{color:var(--a);background:#2a1d1c}#list [aria-current=true] i{color:inherit}#empty{padding:18px 0} [hidden]{display:none!important}
+@media(max-width:820px){main{grid-template-columns:1fr;padding-top:20px;gap:30px}header{height:70px}.brand{font-size:21px}.actions{gap:8px;margin-top:16px}button,.open{font-size:14px;padding:10px 12px}input,select{font-size:16px}#list{max-height:none}.stage{border-radius:8px}}
+</style>
+<header><div class="brand"><svg width="32" height="32" viewBox="0 0 64 64" fill="currentColor"><path d="M50 6C27 9 10 26 6 54c12-6 27-8 42-2-7-13-7-30 2-46z"/><path d="M27 27v18l15-9z" fill="#131414"/></svg>Bloodyfin</div><label class="open" data-es="Abrir archivos">Open files<input type="file" id="files" multiple accept="video/mp4,video/webm,.m4v,.mov"></label></header>
+<main><section><div class="stage"><video controls playsinline preload="none"></video><div id="cover"><svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="3"><circle cx="32" cy="32" r="28"/><circle cx="32" cy="32" r="19"/><path d="M27 23v18l15-9z" fill="currentColor" stroke="none"/></svg><span id="hint" data-es="Abre un vídeo para empezar">Open a video to start</span></div><div id="upnext" hidden><span data-es="Siguiente episodio">Next episode</span><strong></strong><div class="row"><button class="now" data-es="Ver ahora">Watch now</button><button class="stop" data-es="Cancelar">Cancel</button></div></div></div>
+<h1 id="title" data-es="Elige un vídeo">Choose a video</h1><p id="info"></p>
+<div class="actions"><button id="play" hidden data-es="Ver ahora">Watch now</button><button id="next" hidden data-es="Siguiente episodio">Next episode</button><button id="save" hidden data-es="Preparar sin conexión">Save offline</button><button id="remove" hidden data-es="Eliminar copia">Delete copy</button><button id="seen" hidden data-es="Marcar como visto">Mark as watched</button><label id="quality" hidden data-es="Calidad">Quality<select></select></label></div>
+<progress hidden></progress><p id="status" role="status"></p></section>
+<aside><div class="row"><h2 data-es="Biblioteca">Library</h2></div><input id="search" type="search"><select id="season" hidden></select><div id="list"></div><button hidden id="more" data-es="Mostrar más">Show more</button><p id="empty" data-es="Cargando biblioteca…">Loading library…</p></aside></main>
+<script>
+if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('/sw.js').catch(()=>{});
+const block=4194304;
+const $=s=>document.querySelector(s), v=$('video'), save=$('#save'),play=$('#play'),removeBtn=$('#remove'),bar=$('progress'),choice=$('#quality select');
+let items=[],active,url,task,stream,epoch=0,db;
+// Spanish or English, whichever the device asks for first, and English for the rest. Every text has both, side by side.
+const lang=(navigator.languages||[navigator.language]).map(l=>l.slice(0,2).toLowerCase()).find(l=>l==='es'||l==='en')||'en';
+const say=(en,es)=>lang==='es'?es:en;
+document.documentElement.lang=lang;
+if(lang==='es')for(const el of document.querySelectorAll('[data-es]'))el.firstChild.data=el.dataset.es;
+$('#search').placeholder=say('Search by title','Buscar por título');$('#search').setAttribute('aria-label',$('#search').placeholder);$('#season').setAttribute('aria-label',say('Season','Temporada'));
+const mb=n=>(n/1e6).toLocaleString(lang,{maximumFractionDigits:1})+' MB';
+const tell=s=>$('#status').textContent=s;
+const key=x=>JSON.stringify([x.id,x.title,x.size]);
+const time=x=>{try{return Number(localStorage.getItem(key(x)))||0}catch{return 0}};
+const clock=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
+// What this device has seen: for each video, its length `d` once known and whether it is `seen`.
+let marks={};try{marks=JSON.parse(localStorage.getItem('bloodyfin-marks'))||{}}catch{}
+const mark=(x,change)=>{const now={...marks[x.id],...change};if(marks[x.id]?.seen===now.seen&&marks[x.id]?.d===now.d)return false;marks[x.id]=now;try{localStorage.setItem('bloodyfin-marks',JSON.stringify(marks))}catch{}return true};
+const seen=x=>!!marks[x.id]?.seen;
+// The last 5% is credits: there is nothing to go back to.
+const over=(t,d)=>d>0&&t>d*.95;
+const from=x=>over(time(x),marks[x.id]?.d)?0:time(x);
+const called=x=>x.name||x.title;
+const group=x=>x.show?JSON.stringify([x.show,x.season]):'';
+const seasonName=x=>x.season_name?(x.season?x.season+'. ':'')+x.season_name:x.season?say('Season ','Temporada ')+x.season:say('Specials','Especiales');
+// Specials go after the last season.
+const order=(a,b)=>(a.show?0:1)-(b.show?0:1)||(a.show||'').localeCompare(b.show||'',lang)||(a.season||Infinity)-(b.season||Infinity)||(a.episode||0)-(b.episode||0)||a.title.localeCompare(b.title,lang,{numeric:true});
+function after(x){
+ if(!x?.show)return;
+ const all=items.filter(y=>y.show===x.show&&!y.file),y=all[all.indexOf(x)+1];
+ return y&&(y.season||!x.season)?y:undefined
+}
+let limit=20,shown='';$('#more').onclick=()=>{limit+=20;render()};
+$('#season').onchange=e=>{shown=e.target.value;limit=20;render();$('#list').scrollTop=0};
+function seasons(){
+ const pick=$('#season'),all=new Map();for(const x of items)if(!all.has(group(x)))all.set(group(x),x);
+ pick.hidden=all.size<2;if(!all.has(shown))shown=active?group(active):[...all.keys()][0]||'';
+ const shows=new Set(items.map(x=>x.show||''));
+ pick.replaceChildren(...[...shows].map(show=>{
+ const options=[...all].filter(([,x])=>(x.show||'')===show).map(([value,x])=>new Option(show?seasonName(x):say('Other videos','Otros vídeos'),value));
+ if(!show||shows.size<2)return options;
+ const set=document.createElement('optgroup');set.label=show;set.append(...options);return [set]
+ }).flat());
+ pick.value=shown
+}
+function render(){
+ const q=$('#search').value.trim().toLocaleLowerCase(),list=$('#list');list.replaceChildren();seasons();
+ const found=items.filter(x=>q?[x.title,x.name,x.show,x.season_name].some(t=>t?.toLocaleLowerCase().includes(q)):group(x)===shown),total=found.length;
+ if(found.indexOf(active)>=limit&&!q)limit=found.indexOf(active)+1;
+ for(const [i,x] of found.slice(0,limit).entries()){
+ const b=document.createElement('button'),iTag=document.createElement('i'),name=document.createElement('span'),sub=document.createElement('small');
+ b.setAttribute('aria-current',String(x===active));iTag.textContent=x===active?'▶':String(x.episode||i+1);name.textContent=called(x);
+ const at=from(x),d=marks[x.id]?.d,facts=[at?d?(m=>say(m+' min left','Quedan '+m+' min'))(Math.max(1,Math.round((d-at)/60))):say('Watched up to ','Visto hasta ')+clock(at):seen(x)&&say('Watched','Visto'),x.file?'Local':x.saved&&say('Offline','Sin conexión'),q&&x.show&&seasonName(x),!x.show&&!x.file&&!x.saved&&mb(x.size)].filter(Boolean);
+ sub.textContent=facts.join(', ');b.classList.toggle('seen',seen(x)&&!at);
+ let lead=iTag;
+ if(x.still){
+ lead=document.createElement('span');lead.className='shot';b.classList.add('pictured');
+ const img=new Image();img.loading='lazy';img.alt='';img.onerror=()=>img.remove();img.src='/still/'+encodeURIComponent(x.id);lead.append(img);
+ if(at&&d){const done=document.createElement('b');done.style.width=100*at/d+'%';lead.append(done)}
+ }
+ if(facts.length)name.append(sub);b.append(lead,name);b.onclick=()=>{if(x!==active)select(x);if($('.stage').getBoundingClientRect().top<0)scrollTo(0,0)};list.append(b)}
+ $('#more').hidden=total<=limit;$('#empty').hidden=!!list.children.length;$('#empty').textContent=items.length?say('No matches','Sin coincidencias'):say('Open files from this device or connect the Bloodyfin server.','Abre archivos de este dispositivo o conecta el servidor de Bloodyfin.')
+}
+function select(x){
+ hush();if(x!==active){shown=group(x);limit=20}
+ epoch++;task?.abort();task=null;bar.hidden=true;unload();
+ active=x;$('#title').textContent=called(x);$('#info').textContent=x.show?[x.show,x.season?say('season ','temporada ')+x.season:say('specials','especiales'),say('episode ','episodio ')+x.episode].join(', '):mb(x.size);$('#cover').hidden=false;
+ $('#hint').textContent=x.saved||x.file?say('Available offline','Disponible sin conexión'):say('Play online or offline','Reproducción en línea o sin conexión');
+ play.hidden=false;play.textContent=from(x)?say('Resume at ','Continuar en ')+clock(from(x)):x.saved||x.file?say('Play','Reproducir'):say('Watch now','Ver ahora');$('#next').hidden=!after(x);seenBtn();save.hidden=!!(x.file||x.saved||!db);removeBtn.hidden=!x.saved;
+ save.textContent=say('Save offline','Preparar sin conexión');qualities(x);tell(x.file||x.saved?'':db?'':say('Storage is not available. You can play online.','Almacenamiento no disponible. Puedes reproducir en línea.'));render();
+ const row=$('#list [aria-current=true]');if(row&&matchMedia('(min-width:821px)').matches)$('#list').scrollTop=row.offsetTop-$('#list').offsetTop-60;
+ if(!x.file&&!x.saved)start(x,from(x))
+}
+function seenBtn(){$('#seen').hidden=!active||!!active.file;$('#seen').textContent=active&&seen(active)?say('Mark as unwatched','Marcar como no visto'):say('Mark as watched','Marcar como visto')}
+// Taking the mark off during the credits holds: they do not put it back.
+let undone;
+$('#seen').onclick=()=>{
+ const now=!seen(active);mark(active,{seen:now});undone=now?null:active;
+ if(now&&v.paused)try{localStorage.removeItem(key(active))}catch{}
+ seenBtn();render()
+};
+// The next episode starts by itself, but not all night long: after three in a row it asks.
+let countdown,alone=0;
+for(const name of ['pointerdown','keydown'])addEventListener(name,()=>alone=0,{capture:true});
+function hush(){clearInterval(countdown);$('#upnext').hidden=true}
+function advance(){const y=after(active);if(y){select(y);play.onclick()}}
+function offer(){
+ const y=after(active);if(!y)return;
+ const now=$('#upnext .now');let left=8;
+ $('#upnext strong').textContent=called(y);$('#upnext').hidden=false;now.textContent=say('Watch now','Ver ahora');
+ // Changing video would also cancel a copy being saved.
+ if(task||++alone>3)return;
+ const tick=()=>{if(!left){advance();return}now.textContent=say('Watch now','Ver ahora')+' ('+left--+')'};
+ tick();countdown=setInterval(tick,1000)
+}
+$('#next').onclick=$('#upnext .now').onclick=advance;$('#upnext .stop').onclick=hush;
+const loaded=()=>v.hasAttribute('src')||v.childElementCount>0;
+function unload(){stream?.abort();stream=null;v.pause();v.replaceChildren();v.removeAttribute('src');v.load();if(url)URL.revokeObjectURL(url);url=null}
+function resume(t){const n=epoch;v.onloadedmetadata=()=>{if(epoch===n&&t>0&&t<v.duration-3)v.currentTime=t}}
+// Plays from pieces that start at any keyframe, choosing the version for each one.
+// Anything the server cannot cut plays from the whole file.
+const AHEAD=180,BEHIND=30,SILENCE=4000,Source=AbortSignal.any&&(window.ManagedMediaSource||window.MediaSource);
+let speed=0,wanted='auto';try{speed=Number(localStorage.getItem('bloodyfin-speed'))||0;wanted=localStorage.getItem('bloodyfin-quality')||'auto'}catch{}
+// Copies in HEVC are half the data or less, where the device has a decoder for them.
+const HEVC=!!(window.ManagedMediaSource||window.MediaSource)?.isTypeSupported?.('video/mp4; codecs="hvc1.2.4.L93.B0"')||!Source&&!!v.canPlayType('video/mp4; codecs="hvc1.2.4.L93.B0"');
+const height=name=>name==='original'?Infinity:parseInt(name);
+/** Every way this device can play `x`, smallest file first. */
+const versions=x=>[...(x.direct===false?[]:[{name:'original',size:x.size}]),...(x.renditions||[])].filter(r=>HEVC||!r.name.endsWith('-hevc')).sort((a,b)=>a.size-b.size);
+const label=name=>name==='original'?'Original':name.replace('-hevc',say('p compact','p compacta')).replace(/^\d+$/,'$&p');
+/** The version to play or save as one file: the one chosen, or the best every player opens. */
+const single=x=>{const all=versions(x);return all.find(r=>r.name===wanted)||all.findLast(r=>r.name==='original')||all.findLast(r=>!r.name.endsWith('-hevc'))||all.at(-1)};
+function qualities(x){
+ const all=x.file||x.saved?[]:versions(x).sort((a,b)=>height(b.name)-height(a.name)||b.size-a.size);
+ $('#quality').hidden=all.length<2;
+ choice.replaceChildren(...[['auto',say('Automatic','Automática')],...all.map(r=>[r.name,label(r.name)+' ('+mb(r.size)+')'])].map(([value,text])=>new Option(text,value)));
+ choice.value=all.some(r=>r.name===wanted)?wanted:'auto'
+}
+choice.onchange=()=>{
+ wanted=choice.value;try{localStorage.setItem('bloodyfin-quality',wanted)}catch{}
+ if(stream?.change)stream.change();else if(active&&loaded()&&!active.file&&!active.saved)whole(active,v.currentTime)
+};
+const until=(signal,begin)=>new Promise((ok,fail)=>{
+ if(signal.aborted)return fail(signal.reason);
+ const end=()=>{stop();fail(signal.reason)},stop=begin(()=>{signal.removeEventListener('abort',end);stop();ok()});
+ signal.addEventListener('abort',end,{once:true})
+});
+const once=(target,name,signal)=>until(signal,done=>{target.addEventListener(name,done);return()=>target.removeEventListener(name,done)});
+const wait=(ms,signal)=>until(signal,done=>{const t=setTimeout(done,ms);return()=>clearTimeout(t)});
+const bufferedTo=t=>{for(let i=0;i<v.buffered.length;i++)if(v.buffered.start(i)<=t+.1&&v.buffered.end(i)>t)return v.buffered.end(i);return t};
+function whole(x,t){const playing=!v.paused;unload();resume(t);v.src=source(x);if(playing)v.play().catch(()=>{})}
+function start(x,t){
+ if(!Source)return whole(x,t);
+ const ctrl=stream=new AbortController(),signal=ctrl.signal,media=new Source();
+ const stats={opened:0,first:0,stalls:0,stalled:0,reduced:0,pieces:0,played:0};
+ let buffer,type,run,total=1500,all=versions(x),now=all[0],joint=0,span=[0,0],ahead=AHEAD;
+ const open=once(media,'sourceopen',signal);open.catch(()=>{});
+ url=URL.createObjectURL(media);
+ // The second source also gives AirPlay a file it can open.
+ for(const src of [url,source(x)]){const el=document.createElement('source');el.src=src;el.type='video/mp4';v.append(el)}
+ resume(t);v.preload='auto';v.load();
+ const room=()=>bufferedTo(v.currentTime)-v.currentTime;
+ const change=async(fn,sig)=>{if(buffer.updating)await once(buffer,'updateend',sig);fn();if(buffer.updating)await once(buffer,'updateend',sig)};
+ const trim=async sig=>{const end=v.currentTime-BEHIND;if(end>0&&v.buffered.length&&v.buffered.start(0)<end)await change(()=>buffer.remove(0,end),sig)};
+ const append=async(bytes,sig)=>{
+ try{await change(()=>buffer.appendBuffer(bytes),sig)}catch(e){
+ if(e.name==='QuotaExceededError'){
+ const end=bufferedTo(v.currentTime);ahead=Math.max(20,(end-v.currentTime)*.7);
+ await trim(sig);await change(()=>buffer.remove(end+1,Infinity),sig)
+ }
+ throw e
+ }
+ };
+ // Playing without a stop comes first: unless bandwidth is ample, a version of up to 0.6 Mb/s
+ // builds a reserve before the better ones, or a smaller one still where that is too much.
+ // On the first visit nothing is known: it tries up to 3.2 Mb/s, and a slow first piece is left halfway.
+ const best=()=>{
+ const fixed=all.find(r=>r.name===wanted);if(fixed)return fixed;
+ const rate=r=>r.size/total,have=room(),ample=r=>speed>rate(r)*4||(have>30&&speed>rate(r)*1.5)||(have>60&&speed>rate(r)*1.1);
+ return all.findLast(ample)||all.findLast(r=>rate(r)<75000&&speed>rate(r)*1.3)||(speed?null:all.findLast(r=>rate(r)<400000))||all[0]
+ };
+ const measured=value=>{speed=speed&&value>speed?speed*.6+value*.4:value;try{localStorage.setItem('bloodyfin-speed',Math.round(speed))}catch{}};
+ async function piece(ms,outer){
+ now=best();const reducible=wanted==='auto'&&now!==all[0],begun=performance.now(),quiet=new AbortController(),sig=AbortSignal.any([outer,quiet.signal]);
+ // A phone changing networks can leave a connection open and silent for minutes.
+ let timer;const heard=()=>{clearTimeout(timer);timer=setTimeout(()=>quiet.abort(),SILENCE)};heard();
+ span=[ms/1000,ms/1000+8];joint=ms;
+ try{
+ const r=await fetch('/stream/'+encodeURIComponent(x.id)+'/'+now.name+'/'+ms,{signal:sig,cache:'no-store'});
+ const kind=r.headers.get('Content-Type');
+ if(r.status===404||r.status===415||r.ok&&!Source.isTypeSupported(kind)){
+ r.body?.cancel();all=all.filter(other=>other!==now);if(all.length)return ms;
+ throw Object.assign(Error('unsupported'),{fatal:true})
+ }
+ if(!r.ok)throw Error('status');
+ const next=r.headers.has('X-Next')?Number(r.headers.get('X-Next')):null,size=Number(r.headers.get('Content-Length'));
+ joint=Number(r.headers.get('X-Start'));span=[joint/1000,next===null?Infinity:next/1000];total=Number(r.headers.get('X-Duration'))/1000||total;
+ clearTimeout(timer);await open;heard();
+ if(!buffer){buffer=media.addSourceBuffer(kind);media.duration=total}
+ else if(kind!==type){if(buffer.updating)await once(buffer,'updateend',sig);buffer.changeType(kind)}
+ type=kind;
+ const reader=r.body.getReader();let got=0;
+ // Data also waits when it would replace what is about to be shown: new frames push out the old ones after them.
+ let held=room()<1||joint/1000<v.currentTime+1.5?[]:null;
+ for(;;){
+ const {done,value}=await reader.read();if(done)break;
+ heard();got+=value.length;
+ const spent=performance.now()-begun,pace=1000*got/spent;
+ // Two seconds at once, or up to four on a tight connection, so playback does not start only to stop again.
+ if(held){
+ held.push(value);const need=now.size/total,enough=size*(pace>need*3?.25:pace>need*1.6?.35:.5);
+ // The connection may have changed since the last film: do not wait here for a version that is too big for it.
+ if(got<enough){if(reducible&&spent>500&&(enough-got)/pace>1){measured(Math.min(pace,need));quiet.abort();throw Object.assign(Error('slow'),{slow:true})}continue}
+ const first=held;held=null;for(const bytes of first)await append(bytes,sig)
+ }else await append(value,sig);
+ if(reducible&&!v.paused&&spent>1500&&room()<5&&(size-got)/pace>room()-1){measured(Math.min(pace,now.size/total));quiet.abort();throw Object.assign(Error('slow'),{slow:true})}
+ }
+ if(got!==size)throw Error('incomplete');
+ // After a piece is cancelled halfway, WebKit sometimes takes the next ones and throws them away without
+ // an error, until it is reset again. Only what is about to be shown matters: iOS may drop the rest on purpose.
+ const at=v.currentTime,here=Math.max(at,joint/1000);
+ if(joint/1000<at+1&&at<span[1]-.5&&bufferedTo(here)<=here)throw Object.assign(Error('lost'),{lost:true});
+ measured(1000*got/(performance.now()-begun));
+ stats.pieces++;if(now!==all.at(-1))stats.reduced++;
+ return next
+ }finally{clearTimeout(timer)}
+ }
+ async function fill(from){
+ run?.abort();run=new AbortController();const sig=AbortSignal.any([signal,run.signal]);
+ let ms=Math.floor(from*1000),tries=0;
+ span=[from,from+8];
+ try{
+ if(buffer){if(buffer.updating)await once(buffer,'updateend',sig);if(media.readyState==='open')buffer.abort()}
+ while(ms!==null){
+ // Until the first play, one piece is enough to start at once without spending mobile data.
+ // iOS says when it wants no more data and may drop what it gets anyway: keep a minute even then.
+ while(room()>(v.played.length||!v.paused?(media.streaming===false?Math.min(60,ahead):ahead):2))await wait(250,sig);
+ let broken=false;try{ms=await piece(ms,sig);tries=0}catch(e){broken=true;
+ if(sig.aborted||e.fatal||v.error)throw e;
+ if(buffer&&media.readyState==='open')buffer.abort();
+ // Leaving a piece halfway would leave a hole: replace it from its keyframe unless playback already reached it.
+ const again=now!==all[0]&&v.currentTime<joint/1000-.5&&joint<=ms;
+ if(again)ms=joint;else ms=Math.floor(Math.max(ms,bufferedTo(ms/1000)*1000));
+ if(e.lost&&tries++>4)throw e;
+ if(!e.slow&&!e.lost){
+ speed*=.5;
+ if(++tries>1&&!v.paused&&v.readyState<3)tell(say('Reconnecting…','Reconectando…'));
+ await until(sig,done=>{const t=setTimeout(done,Math.min(2000,250*2**tries));addEventListener('online',done);return()=>{clearTimeout(t);removeEventListener('online',done)}})
+ }
+ }
+ // After a seek back, skip what is already there.
+ if(!broken&&ms!==null){const end=bufferedTo(ms/1000);if(end-ms/1000>1)ms=Math.floor(end*1000)}
+ if(buffer)await trim(sig)
+ }
+ if(media.readyState==='open')media.endOfStream();
+ span=[0,0]
+ }catch(e){if(!sig.aborted&&stream===ctrl)whole(x,v.currentTime||t)}
+ }
+ const covered=at=>at>=span[0]-1&&at<span[1];
+ // A hair of buffered picture at the very point is not enough for a browser to finish a jump there.
+ const lacks=at=>bufferedTo(at)<Math.min(at+.3,(v.duration||Infinity)-.1);
+ v.addEventListener('seeking',()=>{const at=v.currentTime;if(lacks(at)&&!covered(at))fill(at)},{signal});
+ const hop=()=>{
+ const at=v.currentTime;
+ for(let i=1;i<v.buffered.length;i++){const from=v.buffered.start(i);if(from>at&&from-at<.6&&v.buffered.end(i-1)-at<.2){v.currentTime=from+.01;return true}}
+ return false
+ };
+ v.addEventListener('waiting',()=>{if(!v.seeking)hop()},{signal});
+ // Watches the picture itself: a stall is time that should have moved and did not, whatever the browser reports.
+ let last=v.currentTime,seen=performance.now(),still=0,patience=500,stuck=0;
+ const watch=setInterval(()=>{
+ const at=v.currentTime,now=performance.now(),step=Math.min(1000,now-seen);seen=now;
+ if(!v.paused&&!stats.opened)stats.opened=now;
+ // A jump that waits for data nobody is fetching would wait for ever.
+ stuck=v.seeking&&buffer&&lacks(at)&&!covered(at)?stuck+step:0;
+ if(stuck>1500){stuck=0;fill(at)}
+ if(v.paused||v.ended||v.seeking||document.hidden||at!==last){
+ if(at>last&&at-last<2){stats.played+=at-last;if(!stats.first&&stats.opened)stats.first=now-stats.opened}
+ if(at>last)patience=500;last=at;still=0;return
+ }
+ still+=step;
+ if(stats.first&&still>=500){if(still-step<500){stats.stalls++;stats.stalled+=still}else stats.stalled+=step}
+ if(still<500||!buffer){if(still>15000&&!buffer&&media.readyState!=='open')whole(x,at||t);return}
+ if(hop())return;
+ if(room()>1){if(stats.first&&still>=patience){still=0;patience=2500;v.currentTime=at+.05}}else if(!covered(at))fill(at)
+ },250);
+ // One line per minute in the server's log, without titles: how playback really went on this device.
+ let sent=0;
+ const report=()=>{
+ if(stats.played-sent<5&&!(stats.stalls>stats.sent))return;sent=stats.played;stats.sent=stats.stalls;
+ fetch('/report/'+[window.MediaSource?0:1,stats.first,stats.played*1000,stats.stalls,stats.stalled,speed/125,stats.pieces,stats.reduced].map(Math.round).join('/'),{keepalive:true}).catch(()=>{})
+ };
+ stats.sent=0;const reports=setInterval(report,60000);
+ for(const name of ['pause','ended'])v.addEventListener(name,report,{signal});
+ addEventListener('pagehide',report,{signal});
+ signal.addEventListener('abort',()=>{clearInterval(watch);clearInterval(reports);report()});
+ // A new quality shows within seconds: what is buffered further ahead is fetched again.
+ ctrl.change=()=>{run?.abort();const from=v.currentTime+3;(async()=>{if(buffer&&media.readyState!=='closed'){await change(()=>buffer.remove(from,Infinity),signal)}fill(bufferedTo(v.currentTime))})().catch(e=>{if(!signal.aborted)console.warn('quality change failed',e)})};
+ fill(t)
+}
+function store(mode,fn){return new Promise((ok,fail)=>{const tx=db.transaction('videos',mode),req=fn(tx.objectStore('videos'));tx.oncomplete=()=>ok(req.result);tx.onabort=()=>fail(tx.error)})}
+function source(x,name=single(x).name){return '/media/'+encodeURIComponent(x.id)+'/'+name}
+play.onclick=async()=>{
+ const x=active,n=epoch;
+ try{
+ if(!loaded()){
+ let local=x.file,offline;
+ if(x.saved){
+ const k=key(x),meta=await store('readonly',s=>s.get(k));
+ if(meta?.blocks&&navigator.serviceWorker?.controller)offline='/offline?key='+encodeURIComponent(k);
+ else if(meta?.blocks){
+ const parts=[];for(let i=0;i<meta.blocks;i++){const bytes=await store('readonly',s=>s.get([meta.from||k,i]));if(!bytes)throw Error('missing');parts.push(new Blob([bytes]))}
+ local=new Blob(parts,{type:'video/mp4'})
+ }else local=meta?.blob
+ }
+ if(n!==epoch)return;
+ if(x.saved&&!local&&!offline){x.saved=false;select(x);tell(say('The copy has expired. Save it again.','La copia ha caducado. Vuelve a prepararla.'));return}
+ if(local||offline){resume(from(x));v.src=local?(url=URL.createObjectURL(local)):offline}else start(x,from(x))
+ }
+ $('#cover').hidden=true;await v.play()
+ }catch(e){if(n===epoch)tell(say('Press play on the video. If it does not start, check the format and the connection.','Pulsa reproducir en el vídeo. Si no arranca, comprueba el formato y la conexión.'))}
+};
+v.onplaying=()=>{hush();if(active&&!active.file)try{localStorage.setItem('bloodyfin-last',active.id)}catch{}if(!task)tell((v.src.startsWith('blob:')||v.src.includes('/offline?'))?say('Playing from this device.','Reproduciendo desde el dispositivo.'):say('Playing online.','Reproduciendo en línea.'))};
+v.onwaiting=()=>{if(!task&&v.currentTime>0)tell(say('Waiting for data…','Esperando datos…'))};
+v.onerror=()=>{if(stream)whole(active,v.currentTime);else if(loaded()){tell(say('The video could not be read. Check the network or open a compatible MP4.','No se pudo leer el vídeo. Comprueba la red o abre un MP4 compatible.'));unload()}};
+v.ontimeupdate=()=>{
+ if(!active||!(v.currentTime>0))return;
+ try{localStorage.setItem(key(active),v.ended?0:Math.floor(v.currentTime))}catch{}
+ // Whole seconds: the length can change by a hair when the last piece arrives.
+ const d=Math.round(v.duration);
+ const credits=over(v.currentTime,d);if(!credits&&undone===active)undone=null;
+ if(d>0&&isFinite(d)&&mark(active,credits&&undone!==active?{d,seen:true}:{d})){seenBtn();render()}
+};
+v.onended=()=>{try{localStorage.removeItem(key(active))}catch{}if(undone!==active)mark(active,{seen:true});seenBtn();render();offer()};
+save.onclick=async()=>{
+ if(task){task.abort();return}
+ const x=active,n=epoch,ctrl=task=new AbortController(),signal=ctrl.signal,version=single(x);
+ save.textContent=say('Cancel','Cancelar');bar.hidden=false;bar.max=version.size;bar.value=0;
+ // A phone that locks stops the download, and a browser short of space may drop copies nobody asked it to keep.
+ let awake;navigator.storage?.persist?.().catch(()=>{});navigator.wakeLock?.request('screen').then(w=>{if(task===ctrl)awake=w;else w.release()}).catch(()=>{});
+ try{
+ const k=key(x),from=version.name==='original'?k:k+version.name;let pos=0;
+ if(v.paused&&loaded()){unload();$('#cover').hidden=false}
+ const existing=new Set((await store('readonly',s=>s.getAllKeys(IDBKeyRange.bound([from,0],[from,Number.MAX_SAFE_INTEGER])))).map(a=>a[1]));
+ while(pos<version.size){
+ const idx=pos/block,end=Math.min(version.size-1,pos+block-1);
+ if(existing.has(idx)){pos=end+1;bar.value=pos;continue}
+ let part;
+ for(let attempt=0;;attempt++){
+ try{
+ const r=await fetch(source(x,version.name),{headers:{Range:'bytes='+pos+'-'+end},signal,cache:'no-store'});
+ if(r.status!==206||r.headers.get('Content-Range')!=='bytes '+pos+'-'+end+'/'+version.size)throw Error('range');
+ part=await r.arrayBuffer();if(part.byteLength!==end-pos+1)throw Error('size');break
+ }catch(e){if(signal.aborted||attempt>=3)throw e;tell(say('Reconnecting…','Reconectando…'));await new Promise(r=>setTimeout(r,500*2**attempt))}
+ }
+ if(signal.aborted)throw Error('cancelled');await store('readwrite',s=>s.put(part,[from,idx]));pos=end+1;bar.value=pos;tell(mb(pos)+say(' of ',' de ')+mb(version.size))
+ }
+ if(signal.aborted)throw Error('cancelled');
+ await store('readwrite',s=>s.put({id:x.id,title:x.title,size:version.size,blocks:Math.ceil(version.size/block),from},k));x.saved=true;
+ if(epoch===n){if(v.paused)select(x);else{save.hidden=true;removeBtn.hidden=false;tell(say('Copy ready. Open the video again to use it.','Copia lista. Vuelve a abrir el vídeo para usarla.'))}render()}
+ }catch(e){if(n===epoch)tell(signal.aborted?say('Download cancelled.','Descarga cancelada.'):e.name==='QuotaExceededError'?say('The device is out of space.','Falta espacio en el dispositivo.'):say('The copy could not be completed. Check the connection and try again.','No se pudo completar la copia. Comprueba la conexión e inténtalo de nuevo.'))}
+ finally{awake?.release().catch(()=>{});if(task===ctrl){task=null;save.textContent=say('Save offline','Preparar sin conexión');bar.hidden=true}}
+};
+removeBtn.onclick=async()=>{const x=active;if(!confirm(say('Delete the copy on this device? The original is kept.','¿Eliminar la copia de este dispositivo? El original se conserva.')))return;await store('readwrite',s=>{s.delete(IDBKeyRange.bound([key(x),0],[key(x)+'\uffff',0]));return s.delete(key(x))});x.saved=false;if(x===active)select(x)};
+$('#search').oninput=()=>{limit=20;render()};
+$('#files').onchange=e=>{const added=Array.from(e.target.files,f=>({id:'local:'+f.lastModified,title:f.name,size:f.size,file:f}));if(added.length){items.unshift(...added);$('#search').value='';select(added[0])}e.target.value=''};
+(async()=>{
+ const kept=new Set();let data=[],online=false;
+ try{db=await new Promise((ok,fail)=>{/* the name from before the app was called Bloodyfin: a new one would lose saved films */const r=indexedDB.open('reserva',1);r.onupgradeneeded=()=>r.result.createObjectStore('videos');r.onsuccess=()=>ok(r.result);r.onerror=()=>fail(r.error)});
+ const keys=await store('readonly',s=>s.getAllKeys());for(const k of keys){if(typeof k==='string')kept.add(k)}}catch{db=null}
+ if(location.protocol!=='file:'&&navigator.onLine)try{data=await(await fetch('/api/library',{signal:AbortSignal.timeout(5000)})).json();online=true;try{localStorage.setItem('bloodyfin-library',JSON.stringify(data))}catch{}}catch{}
+ // With no server, the last list still knows the names and seasons of what is saved here.
+ if(!online)try{data=JSON.parse(localStorage.getItem('bloodyfin-library'))||[]}catch{}
+ for(const x of data){x.saved=kept.delete(key(x));if(x.saved||online)items.push(x)}
+ for(const k of kept){const [id,title,size]=JSON.parse(k);items.push({id,title,size,saved:true})}
+ items.sort((a,b)=>!!b.file-!!a.file||order(a,b));
+ if(active||!items.length)return render();
+ let last;try{last=localStorage.getItem('bloodyfin-last')}catch{}
+ const x=items.find(x=>x.id===last);
+ select(x&&seen(x)&&!from(x)&&after(x)||x||items[0])
+})();
+</script></html>

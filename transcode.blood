@@ -1,0 +1,456 @@
+namespace bloodyfin.transcode
+
+/// What `bloodyfin prepare` was asked to make.
+pub struct Plan {
+    media: str,
+    renditions: str,
+    heights: Vec<u64>,
+    /// Also an HEVC copy at the original's size, compressed as far as `quality` allows.
+    compact: bool,
+    quality: f64,
+    encoder: Encoder,
+    /// Directory with `ffmpeg`, `ffprobe` and perhaps `bloodletter`, empty to use `PATH`.
+    tools: str,
+    only: str,
+    dry_run: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Encoder { Auto, Bloodletter, Vaapi, VideoToolbox, Software }
+
+/// What `ffprobe` says about a file.
+pub struct Source { video: str, pixels: str, width: u64, height: u64, seconds: f64, audio: str }
+
+/// How a compact copy is scored against its original: VMAF where ffmpeg has it, SSIM elsewhere.
+@derive(Copy, Eq, Show)
+pub enum Meter { Vmaf, Ssim }
+
+pub struct Failed { what: str }
+
+const DEVICE: str = "/dev/dri/renderD128"
+/// A compact copy that saves less than this is not worth its disk.
+const WORTH_PERCENT: u64 = 85
+const SAMPLE_SECONDS: u64 = 8
+
+/// Average video bitrate in kb/s for H.264 at `height`, for the nearest step at or above it.
+pub fn bitrate(height: u64) -> u64 {
+    for (step, rate) in [(144u64, 110u64), (240, 200), (360, 300), (480, 400), (540, 450), (720, 900), (1080, 2200), (1440, 4500)] {
+        if height <= step { return rate }
+    }
+    9000
+}
+
+pub fn audio_bitrate(height: u64) -> u64 { if height <= 240 { 48 } else if height <= 540 { 64 } else { 128 } }
+
+/// The width that keeps the picture's shape at `height`, even as encoders need.
+pub fn width_at(s: Source, height: u64) -> u64 { (s.width * height / s.height + 1) / 2 * 2 }
+
+/// Whether every browser plays the original's picture and sound as they are.
+pub fn plays_everywhere(name: str, s: Source) -> bool {
+    bloodyfin.library.is_direct(name) && s.video == "h264" && (s.pixels == "yuv420p" || s.pixels == "yuvj420p") && (s.audio == "aac" || s.audio.is_empty())
+}
+
+/// The H.264 heights to make: every one asked for below the original, never larger. An original
+/// some browser cannot play also gets one at its own height, up to 1080 lines.
+pub fn heights_for(name: str, s: Source, asked: Vec<u64>) -> Vec<u64> {
+    let out = [h for h in asked if h < s.height]
+    if !plays_everywhere(name, s) {
+        let full = std.num.min(s.height / 2 * 2, 1080)
+        if !out.contains(full) { out.push(full) }
+    }
+    out.sort()
+    out
+}
+
+fn tool(plan: Plan, name: str) -> str { if plan.tools.is_empty() { name.clone() } else { std.path.join(plan.tools, name) } }
+
+/// Runs a program to its end and answers what it wrote to its two outputs together.
+fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        "${out.stdout}\n${out.stderr}"
+    } catch {
+        std.sys.IoError { path, .. } => fail Failed { what: "cannot run $path" },
+        std.sys.Nonzero { output } => fail Failed { what: output.stderr.trim().clone() },
+    }
+}
+
+fn ffmpeg(plan: Plan, args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let all: Vec<str> = ["-nostdin", "-hide_banner", "-y"]
+    push_all(mut all, args)
+    run(tool(plan, "ffmpeg"), all)?
+}
+
+/// Reads `key=value` lines of `ffprobe`. Video lines come before sound lines.
+pub fn parse_probe(text: str) -> Source fails { Failed } {
+    let s = Source { video: "", pixels: "", width: 0, height: 0, seconds: 0.0, audio: "" }
+    let codec = ""
+    for line in text.lines() {
+        let at = line.find("=") ?? continue
+        let value = line[at + 1..line.len()].trim().clone()
+        match line[0..at] {
+            "codec_name" => { codec = value },
+            "codec_type" => {
+                if value == "video" && s.video.is_empty() { s.video = codec.clone() }
+                if value == "audio" && s.audio.is_empty() { s.audio = codec.clone() }
+            },
+            "width" => { if s.width == 0 { s.width = std.num.parse_u64(value) ?? 0 } },
+            "height" => { if s.height == 0 { s.height = std.num.parse_u64(value) ?? 0 } },
+            "pix_fmt" => { if s.pixels.is_empty() { s.pixels = value } },
+            "duration" => { s.seconds = std.num.parse_f64(value) ?? 0.0 },
+            _ => {},
+        }
+    }
+    if s.width == 0 || s.height == 0 || s.seconds <= 0.0 { fail Failed { what: "no readable video in it" } }
+    s
+}
+
+fn probe(plan: Plan, path: str) -> Source needs { std.sys.Process } fails { Failed } {
+    parse_probe(run(tool(plan, "ffprobe"), ["-v", "error", "-show_entries", "stream=codec_name,codec_type,width,height,pix_fmt:format=duration", "-of", "default=noprint_wrappers=1", path.clone()])?)?
+}
+
+/// The fastest encoder of ffmpeg that really works here: each one is tried on a second of test picture.
+fn pick_encoder(plan: Plan) -> Encoder needs { std.sys.Process } {
+    if plan.encoder != .Auto && plan.encoder != .Bloodletter { return plan.encoder }
+    for e in [Encoder.VideoToolbox, Encoder.Vaapi] {
+        let args = device_args(e)
+        push_all(mut args, ["-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:d=1", "-vf"])
+        args.push(if e == .Vaapi { "format=nv12,hwupload" } else { "format=nv12" })
+        push_all(mut args, ["-c:v", h264_name(e), "-f", "null", "-"])
+        if (try ffmpeg(plan, args)).is_ok() { return e }
+    }
+    .Software
+}
+
+/// What to try for the H.264 copies, in order. Bloodletter makes better ones than the encoders in graphics chips, with less
+/// work for the processor than ffmpeg gives it, but it leaves some films to others. What hardware refuses, the processor does.
+fn ladder_makers(asked: Encoder, bloodletter: bool, ffmpeg: Encoder) -> Vec<Encoder> {
+    let out: Vec<Encoder> = []
+    if bloodletter && (asked == .Auto || asked == .Bloodletter) { out.push(.Bloodletter) }
+    out.push(ffmpeg)
+    if ffmpeg != .Software { out.push(.Software) }
+    out
+}
+
+fn push_all(mut to: Vec<str>, from: Vec<str>) { for a in from { to.push(a.clone()) } }
+
+fn h264_name(e: Encoder) -> str {
+    match e {
+        .Vaapi => "h264_vaapi",
+        .VideoToolbox => "h264_videotoolbox",
+        .Auto | .Bloodletter | .Software => "libx264",
+    }
+}
+
+fn device_args(e: Encoder) -> Vec<str> { if e == .Vaapi { ["-vaapi_device", DEVICE] } else { [] } }
+
+fn input_args(e: Encoder) -> Vec<str> {
+    match e {
+        .Vaapi => ["-init_hw_device", "vaapi=va:$DEVICE", "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"],
+        .VideoToolbox => ["-hwaccel", "videotoolbox"],
+        .Auto | .Bloodletter | .Software => [],
+    }
+}
+
+/// Every frame keeps its own time, also at a variable rate, and every keyframe of the original is
+/// one here: the player can then change quality at any of them without a hole.
+fn timing_args() -> Vec<str> {
+    ["-force_key_frames", "source", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-video_track_timescale", "90000"]
+}
+
+fn tail_args() -> Vec<str> { ["-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", "-f", "mp4"] }
+
+/// One `ffmpeg` run that decodes `source` once and writes every height to its own file.
+pub fn ladder_args(e: Encoder, source: str, s: Source, heights: Vec<u64>, outputs: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error"]
+    push_all(mut args, input_args(e))
+    push_all(mut args, ["-i", source.clone(), "-filter_complex"])
+    let graph = "[0:v:0]split=${heights.len()}"
+    for h in heights { graph.push("[in$h]") }
+    for h in heights {
+        let size = "w=${width_at(s, h)}:h=$h"
+        let scale = if e == .Vaapi { "scale_vaapi=$size:format=nv12" } else { "scale=$size:flags=bicubic,format=yuv420p" }
+        graph.push(";[in$h]$scale[out$h]")
+    }
+    args.push(graph)
+    for i in 0..heights.len() {
+        let h = heights[i]
+        let rate = bitrate(h)
+        push_all(mut args, ["-map", "[out$h]", "-map", "0:a:0?", "-c:v", h264_name(e), "-profile:v", "high"])
+        push_all(mut args, ["-b:v", "${rate}k", "-maxrate", "${rate * 3 / 2}k", "-bufsize", "${rate * 6}k", "-g", "48", "-bf", "0"])
+        if e == .Software { push_all(mut args, ["-preset", "veryfast"]) }
+        // Measured on an Intel N150 with three heights: waiting for each frame takes 14 s where the default takes 22.
+        if e == .Vaapi { push_all(mut args, ["-async_depth", "1"]) }
+        push_all(mut args, timing_args())
+        push_all(mut args, ["-c:a", "aac", "-ac", "2", "-b:a", "${audio_bitrate(h)}k"])
+        push_all(mut args, tail_args())
+        args.push(outputs[i].clone())
+    }
+    args
+}
+
+/// The same work for `bloodletter`: `ladder FILM HEIGHT:KBPS:SOUND_KBPS=OUTPUT ...`.
+pub fn bloodletter_args(source: str, heights: Vec<u64>, outputs: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["ladder", source.clone()]
+    for i in 0..heights.len() { args.push("${heights[i]}:${bitrate(heights[i])}:${audio_bitrate(heights[i])}=${outputs[i]}") }
+    args
+}
+
+/// HEVC at the original's size. A higher `level` makes a smaller file.
+/// The lossless `trial` sample is decoded by the processor: no Intel decoder reads that profile.
+fn compact_args(e: Encoder, source: str, level: u64, trial: bool, sound: str, output: str) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error"]
+    push_all(mut args, if trial { device_args(e) } else { input_args(e) })
+    push_all(mut args, ["-i", source.clone(), "-map", "0:v:0"])
+    match e {
+        .Vaapi => push_all(mut args, ["-vf", if trial { "format=p010,hwupload" } else { "scale_vaapi=format=p010" }, "-c:v", "hevc_vaapi", "-profile:v", "main10", "-rc_mode", "CQP", "-qp", "$level"]),
+        // VideoToolbox needs two to four times the bits of x265 for the same score, so only its decoder is used.
+        .VideoToolbox | .Auto | .Bloodletter | .Software => push_all(mut args, ["-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "medium", "-crf", "$level", "-x265-params", "log-level=error:open-gop=0"]),
+    }
+    push_all(mut args, ["-g", "240", "-tag:v", "hvc1"])
+    push_all(mut args, timing_args())
+    if sound == "copy" { push_all(mut args, ["-map", "0:a:0?", "-c:a", "copy"]) }
+    if sound == "encode" { push_all(mut args, ["-map", "0:a:0?", "-c:a", "aac", "-ac", "2", "-b:a", "160k"]) }
+    push_all(mut args, tail_args())
+    args.push(output.clone())
+    args
+}
+
+pub fn parse_score(text: str, meter: Meter) -> Option<f64> {
+    let mark = if meter == .Vmaf { "VMAF score: " } else { " All:" }
+    let at = (text.find(mark) ?? return .None) + mark.len()
+    let end = at
+    while end < text.len() && (text.byte(end) == 46 || (text.byte(end) >= 48 && text.byte(end) <= 57)) { end = end + 1 }
+    .Some(std.num.parse_f64(text[at..end]) ?? return .None)
+}
+
+/// SSIM that goes with a VMAF of `quality`: measured on 720p animation, where VMAF 95 was 0.9915 to
+/// 0.994 and VMAF 92 was 0.988. Rough, so it errs on the side of more bits.
+pub fn wanted(meter: Meter, quality: f64) -> f64 { if meter == .Vmaf { quality } else { 0.9925 - (95.0 - quality) * 0.0015 } }
+
+fn score(plan: Plan, meter: Meter, copy: str, original: str) -> f64 needs { std.sys.Process } fails { Failed } {
+    // Frames are paired by number: rounding two clocks would compare neighbours at a variable rate.
+    let pair = "[0:v]format=yuv420p,settb=1/1000,setpts=N[a];[1:v]format=yuv420p,settb=1/1000,setpts=N[b];[a][b]"
+    let filter = if meter == .Vmaf { "libvmaf=n_threads=8:n_subsample=2" } else { "ssim" }
+    let text = ffmpeg(plan, ["-i", copy.clone(), "-i", original.clone(), "-lavfi", "$pair$filter", "-f", "null", "-"])?
+    parse_score(text, meter) ?? fail Failed { what: "ffmpeg gave no score" }
+}
+
+/// What compressing a film came to. Percentages are of the original's size.
+@derive(Copy)
+enum Compact { Made { score: f64, percent: u64 }, NotWorth { percent: u64 }, TooLossy }
+
+/// Makes the smallest HEVC copy whose samples keep `plan.quality`, unless it saves too little.
+fn make_compact(plan: Plan, e: Encoder, meter: Meter, path: str, s: Source, part: str) -> Compact needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let sample = "$part.sample.mkv"
+    let trial = "$part.trial.mp4"
+    defer drop([sample.clone(), trial.clone()])
+    // Three stretches of the film, kept without any loss, stand for the whole of it.
+    let args: Vec<str> = ["-v", "error"]
+    let long = s.seconds > (SAMPLE_SECONDS * 6).to_f64()
+    for share in [0.2f64, 0.5, 0.8] {
+        if long { push_all(mut args, ["-ss", "${(s.seconds * share).to_u64()}"]) }
+        push_all(mut args, ["-t", "$SAMPLE_SECONDS", "-i", path.clone()])
+    }
+    push_all(mut args, ["-filter_complex", "[0:v:0][1:v:0][2:v:0]concat=n=3:v=1", "-c:v", "libx264", "-qp", "0", "-preset", "ultrafast", "-fps_mode", "passthrough", sample.clone()])
+    let _ = ffmpeg(plan, args)?
+
+    let goal = wanted(meter, plan.quality)
+    let low: u64 = 16
+    let high: u64 = 34
+    let best: Option<(u64, f64, u64)> = .None
+    while low <= high {
+        let level = (low + high) / 2
+        let _ = ffmpeg(plan, compact_args(e, sample, level, true, "none", trial))?
+        let got = score(plan, meter, trial, sample)?
+        if got >= goal {
+            best = .Some((level, got, std.sys.Fs.stat(trial)?.len))
+            low = level + 1
+        } else { high = level - 1 }
+    }
+    let .Some((level, got, bytes)) = best else { return .TooLossy }
+    let size = std.sys.Fs.stat(path)?.len
+    let expected = (bytes.to_f64() / (SAMPLE_SECONDS * 3).to_f64() * s.seconds).to_u64()
+    if expected * 100 > size * WORTH_PERCENT { return .NotWorth { percent: expected * 100 / size } }
+    let _ = ffmpeg(plan, compact_args(e, path, level, false, if s.audio == "aac" { "copy" } else { "encode" }, part))?
+    let made = std.sys.Fs.stat(part)?.len
+    if made * 100 > size * WORTH_PERCENT {
+        std.sys.Fs.remove(part)?
+        return .NotWorth { percent: made * 100 / size }
+    }
+    .Made { score: got, percent: made * 100 / size }
+}
+
+struct Todo { relative: str, path: str }
+
+fn collect(root: str, below: str, only: str, mut out: Vec<Todo>) needs { std.sys.Fs, std.sys.Stdio } {
+    let items = try { std.sys.Fs.list(std.path.join(root, below))? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bloodyfin: skipped unreadable directory $path"); return },
+    }
+    for item in items {
+        if item.name.starts_with(".") { continue }
+        let relative = std.path.join(below, item.name)
+        match item.kind {
+            .Dir => collect(root, relative, only, mut out),
+            .File => {
+                if bloodyfin.library.is_media(item.name) && relative.contains(only) {
+                    out.push(Todo { path: std.path.join(root, relative), relative })
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Whether the rendition at `target` is missing or older than its original.
+fn stale(path: str, target: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(target)?.modified < std.sys.Fs.stat(path)?.modified } catch { std.sys.IoError { .. } => true }
+}
+
+/// Where a file is made before it gets its name. An encoder can outlive a `prepare` that was killed, so each
+/// one writes to names of its own.
+fn part_of(target: str, run: u32) -> str {
+    let end = if target.ends_with(".jpg") { "jpg" } else { "mp4" }
+    std.path.join(std.path.parent(target) ?? "", ".part-$run.$end")
+}
+
+/// Whether `name` is one `part_of` gives, today or in release 1.1.0, or a note an encoder keeps next to it.
+fn is_part(name: str) -> bool {
+    if name == ".part.mp4" || name == ".part.jpg" { return true }
+    let rest = name.strip_prefix(".part-") catch { std.NotFound { .. } => return false }
+    let digits: u64 = 0
+    for b in std.bytes.of_str(rest) {
+        if b == '.' { return digits > 0 }
+        if b < '0' || b > '9' { return false }
+        digits = digits + 1
+    }
+    false
+}
+
+/// Removes what a `prepare` that did not end well left under `dir`. Only one runs at a time, so nobody needs it. The
+/// originals are never touched, even if they are in there.
+fn sweep(dir: str, media: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let items = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { path, .. } => { say("cannot look for leftovers in $path"); return } }
+    for item in items {
+        let path = std.path.join(dir, item.name)
+        match item.kind {
+            .Dir => { if path != media { sweep(path, media) } },
+            .File => { if is_part(item.name) { drop([path]) } },
+            _ => {},
+        }
+    }
+}
+
+fn make_places(targets: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for t in targets { std.sys.Fs.make_dir_all(std.path.parent(t) ?? ".")? }
+}
+
+fn drop(parts: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    for p in parts { try { if std.sys.Fs.exists(p)? { std.sys.Fs.remove(p)? } } catch { std.sys.IoError { path, .. } => say("cannot remove $path") } }
+}
+
+fn make_ladder(plan: Plan, e: Encoder, path: str, s: Source, heights: Vec<u64>, targets: Vec<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    make_places(targets)?
+    let parts = [part_of(t, std.sys.Process.pid()) for t in targets]
+    errdefer drop(parts)
+    let _ = if e == .Bloodletter { run(tool(plan, "bloodletter"), bloodletter_args(path, heights, parts))? } else { ffmpeg(plan, ladder_args(e, path, s, heights, parts))? }
+    for i in 0..targets.len() { std.sys.Fs.rename(parts[i], targets[i])? }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodyfin: $line") }
+
+/// One picture that stands for the film, a fifth of the way in: past the titles, far from the end.
+fn make_still(plan: Plan, path: str, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let s = probe(plan, path)?
+    make_places([target.clone()])?
+    let part = part_of(target, std.sys.Process.pid())
+    errdefer drop([part])
+    // A film cut short has nothing at that point, so then it comes from the start.
+    for at in ["${(s.seconds / 5.0).to_u64()}", "0"] {
+        // `thumbnail` takes the most typical of 48 frames, not a black one or a fade.
+        let _ = ffmpeg(plan, ["-v", "error", "-ss", at.clone(), "-i", path.clone(), "-map", "0:v:0", "-vf", "thumbnail=48,scale=320:-2,format=yuvj420p", "-frames:v", "1", "-q:v", "4", "-f", "mjpeg", part.clone()])?
+        if std.sys.Fs.stat(part)?.len > 0 { return std.sys.Fs.rename(part, target)? }
+    }
+    fail Failed { what: "no picture in it" }
+}
+
+/// Makes what is missing, newest names first. Originals are only read. Answers how many files failed.
+pub fn prepare(plan: Plan) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(plan.media)?
+    std.sys.Fs.make_dir_all(plan.renditions)?
+    let renditions = std.sys.Fs.resolve(plan.renditions)?
+    if renditions == root || renditions.starts_with("$root/") { fail Failed { what: "the renditions directory must be outside the media directory" } }
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(renditions, ".lock"))? else {
+        say("another prepare is already running")
+        return 0
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if !plan.dry_run { sweep(renditions, root) }
+    let encoder = pick_encoder(plan)
+    let has_bloodletter = (try run(tool(plan, "bloodletter"), ["version"])).is_ok()
+    if plan.encoder == .Bloodletter && !has_bloodletter { fail Failed { what: "cannot run ${tool(plan, "bloodletter")}" } }
+    let makers = ladder_makers(plan.encoder, has_bloodletter, encoder)
+    let meter = if run(tool(plan, "ffmpeg"), ["-hide_banner", "-filters"])?.contains(" libvmaf ") { Meter.Vmaf } else { Meter.Ssim }
+    let todo: Vec<Todo> = []
+    collect(root, "", plan.only, mut todo)
+    todo.sort_by { (a: Todo, b: Todo) -> Ordering => std.text.cmp(b.relative, a.relative) }
+    say("${todo.len()} videos, encoder ${makers[0]}")
+    let failed: u64 = 0
+    // All of them first: they take a moment each, and the copies may take hours.
+    for t in todo {
+        let still = std.path.join(renditions, bloodyfin.library.still_file(t.relative))
+        if !stale(t.path, still) { continue }
+        if plan.dry_run { say("would make a still of ${t.relative}"); continue }
+        try { make_still(plan, t.path, still)? } catch {
+            Failed { what } => say("no still of ${t.relative}: $what"),
+            std.sys.IoError { path, .. } => say("no still of ${t.relative}: cannot write $path"),
+        }
+    }
+    for t in todo {
+        try {
+            let s = probe(plan, t.path)?
+            let file = bloodyfin.library.rendition_file(t.relative)
+            let heights = [h for h in heights_for(t.relative, s, plan.heights) if stale(t.path, std.path.join(renditions, "$h/$file"))]
+            let targets = [std.path.join(renditions, "$h/$file") for h in heights]
+            if !heights.is_empty() {
+                if plan.dry_run { say("would make $heights of ${t.relative}") } else {
+                    for i in 0..makers.len() {
+                        try {
+                            make_ladder(plan, makers[i], t.path, s, heights, targets)?
+                            break
+                        } catch {
+                            Failed { what } => {
+                                if i + 1 == makers.len() { fail Failed { what } }
+                                say("${t.relative} goes to ${makers[i + 1]}: $what")
+                            },
+                            _ => ?,
+                        }
+                    }
+                    say("made $heights of ${t.relative}")
+                }
+            }
+            let compact = std.path.join(renditions, "${s.height}-hevc/$file")
+            let skip = "$compact.skip"
+            if plan.compact && stale(t.path, compact) && stale(t.path, skip) {
+                if plan.dry_run { say("would compress ${t.relative}") } else {
+                    make_places([compact.clone()])?
+                    let part = part_of(compact, std.sys.Process.pid())
+                    errdefer drop([part])
+                    let result = make_compact(plan, encoder, meter, t.path, s, part)?
+                    if result is .Made { .. } { std.sys.Fs.rename(part, compact)? } else { std.sys.write_text(skip, "")? }
+                    match result {
+                        .Made { score, percent } => say("compressed ${t.relative} to $percent% ($meter $score)"),
+                        .NotWorth { percent } => say("left ${t.relative} as it is: $percent% of its size is not worth a copy"),
+                        .TooLossy => say("left ${t.relative} as it is: no setting keeps the quality asked for"),
+                    }
+                }
+            }
+        } catch {
+            Failed { what } => { failed = failed + 1; say("failed ${t.relative}: $what") },
+            std.sys.IoError { path, .. } => { failed = failed + 1; say("failed ${t.relative}: cannot write $path") },
+        }
+    }
+    failed
+}

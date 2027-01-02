@@ -1,0 +1,63 @@
+namespace bloodyfin.transcode
+
+fn film(video: str, pixels: str, height: u64, audio: str) -> Source {
+    Source { video: video.clone(), pixels: pixels.clone(), width: height * 16 / 9, height, seconds: 60.0, audio: audio.clone() }
+}
+
+test "copies never grow and unplayable originals get one at their own size" {
+    let asked: Vec<u64> = [1080, 720, 540, 360, 240]
+    assert heights_for("a.mp4", film("h264", "yuv420p", 720, "aac"), asked) == [240u64, 360, 540]
+    assert heights_for("a.mkv", film("h264", "yuv420p", 720, "aac"), asked) == [240u64, 360, 540, 720]
+    assert heights_for("a.mp4", film("hevc", "yuv420p10le", 2160, "aac"), asked) == [240u64, 360, 540, 720, 1080]
+    assert heights_for("a.mp4", film("h264", "yuv420p", 480, "ac3"), asked) == [240u64, 360, 480]
+    assert heights_for("a.mp4", film("h264", "yuv420p", 240, "aac"), asked).is_empty()
+}
+
+test "widths stay even and keep the shape" {
+    assert width_at(film("h264", "yuv420p", 1080, "aac"), 540) == 960
+    assert width_at(Source { video: "h264", pixels: "yuv420p", width: 1916, height: 804, seconds: 1.0, audio: "" }, 360) == 858
+    assert bitrate(540) == 450 && bitrate(700) == 900 && bitrate(2160) == 9000
+}
+
+test "one decode feeds every height" {
+    let args = ladder_args(.Vaapi, "in.mkv", film("h264", "yuv420p", 1080, "aac"), [240, 720], ["a", "b"])
+    assert args.contains("[0:v:0]split=2[in240][in720];[in240]scale_vaapi=w=426:h=240:format=nv12[out240];[in720]scale_vaapi=w=1280:h=720:format=nv12[out720]")
+    assert [true for a in args if a == "-i"].len() == 1
+    assert [true for a in args if a == "-force_key_frames"].len() == 2
+}
+
+test "bloodletter gets the same sizes and bitrates" {
+    assert bloodletter_args("in film.mkv", [240, 720], ["a", "b c"]) == ["ladder", "in film.mkv", "240:200:48=a", "720:900:128=b c"]
+}
+
+test "what one encoder refuses goes to the next" {
+    assert ladder_makers(.Auto, true, .Vaapi) == [Encoder.Bloodletter, .Vaapi, .Software]
+    assert ladder_makers(.Bloodletter, true, .Software) == [Encoder.Bloodletter, .Software]
+    assert ladder_makers(.Auto, false, .Vaapi) == [Encoder.Vaapi, .Software]
+    assert ladder_makers(.Vaapi, true, .Vaapi) == [Encoder.Vaapi, .Software]
+    assert ladder_makers(.Software, true, .Software) == [Encoder.Software]
+}
+
+test "two runs never write to the same file" {
+    assert part_of("copies/540/a.mp4", 7) == "copies/540/.part-7.mp4"
+    assert part_of("copies/540/a.mp4", 7) != part_of("copies/540/a.mp4", 8)
+    assert part_of("copies/stills/a.mp4.jpg", 7).ends_with(".jpg")
+}
+
+test "only what a run left behind is a leftover" {
+    for name in [".part.mp4", ".part.jpg", ".part-7.mp4", ".part-7.jpg", ".part-7.mp4.notes.3.mbtree"] { assert is_part(name) }
+    for name in [".partial.mp4", ".part-.mp4", ".part-7", ".part-a7.mp4", "part-7.mp4", ".parts.jpg", "a.mp4"] { assert !is_part(name) }
+}
+
+test "reads what ffprobe and the meters say" {
+    let s = parse_probe("codec_name=hevc\ncodec_type=video\nwidth=1920\nheight=1080\npix_fmt=yuv420p10le\ncodec_name=ac3\ncodec_type=audio\nduration=12.5\n")?
+    assert s.video == "hevc" && s.audio == "ac3" && s.width == 1920 && s.height == 1080 && s.seconds == 12.5
+    assert !plays_everywhere("a.mp4", s)
+    for bad in ["", "codec_name=aac\ncodec_type=audio\nduration=3\n", "width=x\nheight=2\nduration=N/A"] {
+        let refused = try { let _ = parse_probe(bad)?; false } catch { Failed { .. } => true }
+        assert refused
+    }
+    assert (parse_score("[x] VMAF score: 95.25\n", .Vmaf) ?? 0.0) == 95.25
+    assert (parse_score("SSIM Y:0.98 (17) All:0.991257 (20.5)", .Ssim) ?? 0.0) == 0.991257
+    assert parse_score("nothing", .Vmaf).is_none()
+}

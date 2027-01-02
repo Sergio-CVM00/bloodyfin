@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Copies the objects of a cross link to $COLLECT instead of linking; compiles as usual."""
+import os, pathlib, shlex, shutil, sys
+if len(sys.argv) > 1 and sys.argv[1].startswith('@'):
+    for i, arg in enumerate(shlex.split(open(sys.argv[1][1:]).read())):
+        if arg.endswith(('.o', '.a')):
+            shutil.copyfile(arg, pathlib.Path(os.environ['COLLECT']) / f'{i:04d}{pathlib.Path(arg).suffix}')
+    sys.exit('objects collected')
+os.execv('/usr/bin/clang', ['clang', *sys.argv[1:]])

@@ -1,0 +1,597 @@
+namespace bloodyfin.mp4
+
+/// The file is not an MP4 this remuxer can cut: the client falls back to `/media/{id}`.
+@derive(Copy, Eq, Show)
+pub struct Unsupported { why: Reason }
+
+@derive(Copy, Eq, Show)
+pub enum Reason { Malformed, Codec, Edits, TooLarge, SparseKeyframes }
+
+const MAX_MOOV: u64 = 67108864
+const MAX_SAMPLES: u64 = 4000000
+/// Bounds that keep every `time * timescale` product inside `i64`.
+const MAX_TIMESCALE: u64 = 10000000
+const MAX_TICKS: u64 = 274877906944
+const PIECE_SECONDS: u64 = 8
+const MAX_PIECE_SECONDS: u64 = 60
+const MAX_FRAGMENT: u64 = 67108864
+
+/// A box at `at`, its content from `body` up to `end`.
+@derive(Copy)
+struct Atom { at: u64, body: u64, end: u64 }
+
+@derive(Copy)
+struct Sample { dts: u64, duration: u32, cts: i64, size: u32, offset: u64, sync: bool }
+
+pub struct Track {
+    id: u32,
+    timescale: u64,
+    /// Edit list, in track ticks: silence before the track, then media skipped at its start.
+    lead: i64,
+    skip: i64,
+    codec: str,
+    /// The track's `trak` box with empty sample tables, for the initialization segment.
+    header: Vec<u8>,
+    samples: Vec<Sample>,
+}
+
+pub struct Movie {
+    duration_ms: u64,
+    mvhd: Vec<u8>,
+    video: Track,
+    audio: Option<Track>,
+}
+
+/// Half-open runs of sample indexes that travel in one `moof` + `mdat`.
+@derive(Copy)
+struct Fragment { video_from: u64, video_to: u64, audio_from: u64, audio_to: u64 }
+
+/// Bytes of the source file that follow each other in it.
+@derive(Copy, Eq, Show)
+pub struct Run { at: u64, length: u64 }
+
+/// One `moof` with its `mdat` header, then the file bytes that fill that `mdat`.
+pub struct Chunk { head: Vec<u8>, runs: Vec<Run> }
+
+/// A playable cut: initialization segment plus chunks, starting on a keyframe. It borrows nothing
+/// from its [[Movie]], so a shared one is free again before the first byte is sent.
+pub struct Piece {
+    kind: str,
+    duration_ms: u64,
+    init: Vec<u8>,
+    chunks: Vec<Chunk>,
+    length: u64,
+    /// The keyframe it really starts on, at or before the time asked for.
+    start_ms: u64,
+    /// Where the following piece starts, `.None` at the end of the movie.
+    next_ms: Option<u64>,
+}
+
+fn malformed() -> Unsupported { Unsupported { why: .Malformed } }
+
+// Every read of file data goes through these: an index past the end would trap and stop the server.
+fn be32(d: [u8], at: u64) -> u64 fails { Unsupported } {
+    if at > d.len() || d.len() - at < 4 { fail malformed() }
+    (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+}
+
+fn be64(d: [u8], at: u64) -> u64 fails { Unsupported } { (be32(d, at)? << 32) | be32(d, at + 4)? }
+
+fn byte(d: [u8], at: u64) -> u64 fails { Unsupported } {
+    if at >= d.len() { fail malformed() }
+    d[at].to_u64()
+}
+
+fn signed32(x: u64) -> i64 { if x >= 2147483648 { x.to_i64() - 4294967296 } else { x.to_i64() } }
+
+fn atom(d: [u8], at: u64, end: u64) -> Atom fails { Unsupported } {
+    if end > d.len() || at > end { fail malformed() }
+    let size = be32(d, at)?
+    let body = at + 8
+    if size == 1 {
+        size = be64(d, at + 8)?
+        body = at + 16
+    } else if size == 0 { size = end - at }
+    if size < body - at || size > end - at { fail malformed() }
+    Atom { at, body, end: at + size }
+}
+
+fn is_kind(d: [u8], a: Atom, kind: str) -> bool {
+    for i in 0..4 { if d[a.at + 4 + i] != kind.byte(i) { return false } }
+    true
+}
+
+fn find(d: [u8], from: u64, end: u64, kind: str) -> Option<Atom> fails { Unsupported } {
+    let at = from
+    while at < end {
+        let a = atom(d, at, end)?
+        if is_kind(d, a, kind) { return .Some(a) }
+        at = a.end
+    }
+    .None
+}
+
+fn need(d: [u8], parent: Atom, kind: str) -> Atom fails { Unsupported } {
+    find(d, parent.body, parent.end, kind)? ?? fail malformed()
+}
+
+/// Entry count of a full box holding `width`-byte rows from `body + 8`, checked against its size.
+fn rows(d: [u8], a: Atom, width: u64) -> u64 fails { Unsupported } {
+    let n = be32(d, a.body + 4)?
+    if a.end - a.body < 8 || n > (a.end - a.body - 8) / width { fail malformed() }
+    n
+}
+
+fn read_samples(d: [u8], stbl: Atom) -> Vec<Sample> fails { Unsupported } {
+    let stsz = need(d, stbl, "stsz")?
+    let fixed = be32(d, stsz.body + 4)?
+    let count = be32(d, stsz.body + 8)?
+    if count == 0 { fail malformed() }
+    if count > MAX_SAMPLES { fail Unsupported { why: .TooLarge } }
+    let stss = find(d, stbl.body, stbl.end, "stss")?
+    let samples: Vec<Sample> = Vec.with_capacity(count)
+
+    let stsc = need(d, stbl, "stsc")?
+    let runs = rows(d, stsc, 12)?
+    if runs == 0 { fail malformed() }
+    let wide = find(d, stbl.body, stbl.end, "co64")?
+    let chunk_table = if wide is .Some(a) { a } else { need(d, stbl, "stco")? }
+    let chunk_width: u64 = if wide.is_some() { 8 } else { 4 }
+    let run: u64 = 0
+    for chunk in 0..rows(d, chunk_table, chunk_width)? {
+        while run + 1 < runs && be32(d, stsc.body + 8 + (run + 1) * 12)? <= chunk + 1 { run = run + 1 }
+        let per_chunk = be32(d, stsc.body + 8 + run * 12 + 4)?
+        let row = chunk_table.body + 8 + chunk * chunk_width
+        let offset = if chunk_width == 8 { be64(d, row)? } else { be32(d, row)? }
+        if offset > std.sys.MAX_FILE_LEN / 2 { fail malformed() }
+        for _ in 0..per_chunk {
+            if samples.len() == count { break }
+            let size = if fixed != 0 { fixed } else { be32(d, stsz.body + 12 + samples.len() * 4)? }
+            samples.push(Sample { dts: 0, duration: 0, cts: 0, size: size.to_u32(), offset, sync: stss.is_none() })
+            offset = offset + size
+        }
+    }
+    if samples.len() != count { fail malformed() }
+
+    let stts = need(d, stbl, "stts")?
+    let i: u64 = 0
+    let time: u64 = 0
+    for r in 0..rows(d, stts, 8)? {
+        let delta = be32(d, stts.body + 8 + r * 8 + 4)?
+        for _ in 0..be32(d, stts.body + 8 + r * 8)? {
+            if i == count { break }
+            samples[i].dts = time
+            samples[i].duration = delta.to_u32()
+            time = time + delta
+            i = i + 1
+        }
+    }
+    if i != count { fail malformed() }
+    if time > MAX_TICKS { fail Unsupported { why: .TooLarge } }
+
+    if find(d, stbl.body, stbl.end, "ctts")? is .Some(ctts) {
+        let k: u64 = 0
+        for r in 0..rows(d, ctts, 8)? {
+            let cts = signed32(be32(d, ctts.body + 8 + r * 8 + 4)?)
+            for _ in 0..be32(d, ctts.body + 8 + r * 8)? {
+                if k == count { break }
+                samples[k].cts = cts
+                k = k + 1
+            }
+        }
+    }
+    if stss is .Some(a) {
+        for r in 0..rows(d, a, 4)? {
+            let n = be32(d, a.body + 8 + r * 4)?
+            if n == 0 || n > count { fail malformed() }
+            samples[n - 1].sync = true
+        }
+    }
+    samples
+}
+
+/// Supports the edit lists encoders write: an optional empty edit, then one edit to the end.
+fn read_edits(d: [u8], trak: Atom, timescale: u64, movie_timescale: u64) -> (i64, i64) fails { Unsupported } {
+    let .Some(edts) = find(d, trak.body, trak.end, "edts")? else { return (0, 0) }
+    let .Some(elst) = find(d, edts.body, edts.end, "elst")? else { return (0, 0) }
+    let wide = byte(d, elst.body)? == 1
+    let width: u64 = if wide { 20 } else { 12 }
+    let lead: u64 = 0
+    let skip: Option<i64> = .None
+    for r in 0..rows(d, elst, width)? {
+        let row = elst.body + 8 + r * width
+        let duration = if wide { be64(d, row)? } else { be32(d, row)? }
+        let start = if wide { be64(d, row + 8)? } else { be32(d, row + 4)? }
+        let empty = start == (if wide { std.u64.MAX } else { 4294967295 })
+        if skip.is_some() { fail Unsupported { why: .Edits } }
+        if empty {
+            if duration > 4294967295 { fail Unsupported { why: .Edits } }
+            lead = lead + duration * timescale / movie_timescale
+        } else { skip = .Some(start.to_i64()) }
+    }
+    let skipped = skip ?? 0
+    if skipped < 0 || skipped > MAX_TICKS.to_i64() || lead > MAX_TICKS { fail Unsupported { why: .Edits } }
+    (lead.to_i64(), skipped)
+}
+
+/// The RFC 6381 name a browser needs to pick its decoder.
+fn read_codec(d: [u8], stsd: Atom, video: bool) -> str fails { Unsupported } {
+    let unknown = Unsupported { why: .Codec }
+    if be32(d, stsd.body + 4)? != 1 { fail unknown }
+    let entry = atom(d, stsd.body + 8, stsd.end)?
+    if video {
+        if entry.end - entry.body < 78 { fail unknown }
+        if is_kind(d, entry, "hvc1") { return hevc_codec(d, find(d, entry.body + 78, entry.end, "hvcC")? ?? fail unknown)? }
+        if is_kind(d, entry, "av01") { return av1_codec(d, find(d, entry.body + 78, entry.end, "av1C")? ?? fail unknown)? }
+        if !is_kind(d, entry, "avc1") { fail unknown }
+        let config = find(d, entry.body + 78, entry.end, "avcC")? ?? fail unknown
+        if config.end - config.body < 4 { fail malformed() }
+        let profile = std.text.to_hex(d[config.body + 1..config.body + 4].to_vec())
+        return "avc1.$profile"
+    }
+    // The upper half of this word is the sound entry's version: only 0 has the plain MP4 layout.
+    if !is_kind(d, entry, "mp4a") || entry.end - entry.body < 28 || be32(d, entry.body + 8)? >> 16 != 0 { fail unknown }
+    let esds = find(d, entry.body + 28, entry.end, "esds")? ?? fail unknown
+    let at = descriptor(d, esds.body + 4, 3)?
+    if byte(d, at + 2)? & 224 != 0 { fail unknown }
+    at = descriptor(d, at + 3, 4)?
+    if byte(d, at)? != 64 { fail unknown }
+    at = descriptor(d, at + 13, 5)?
+    let object = byte(d, at)? >> 3
+    if object == 0 || object == 31 { fail unknown }
+    "mp4a.40.$object"
+}
+
+/// `hvc1.2.4.L93.B0`: profile, reversed compatibility flags, tier and level, constraint bytes.
+fn hevc_codec(d: [u8], config: Atom) -> str fails { Unsupported } {
+    if config.end - config.body < 13 { fail malformed() }
+    let first = byte(d, config.body + 1)?
+    let space = ["", "A", "B", "C"][first >> 6]
+    let tier = if (first >> 5) & 1 == 1 { "H" } else { "L" }
+    let flags = be32(d, config.body + 2)?
+    let reversed: u64 = 0
+    for bit in 0..32 { if (flags >> bit) & 1 == 1 { reversed = reversed | (1u64 << (31 - bit)) } }
+    let level = byte(d, config.body + 12)?
+    let out = "hvc1.$space${first & 31}.${short_hex(reversed)}.$tier$level"
+    let last: u64 = 6
+    while last > 0 && byte(d, config.body + 5 + last)? == 0 { last = last - 1 }
+    for i in 0..last { out.push(".${short_hex(byte(d, config.body + 6 + i)?)}") }
+    out
+}
+
+/// `av01.0.05M.08`: profile, level, tier and bit depth.
+fn av1_codec(d: [u8], config: Atom) -> str fails { Unsupported } {
+    if config.end - config.body < 4 { fail malformed() }
+    let first = byte(d, config.body + 1)?
+    let second = byte(d, config.body + 2)?
+    let level = first & 31
+    let pad = if level < 10 { "0" } else { "" }
+    let tier = if second >> 7 == 1 { "H" } else { "M" }
+    let depth = if (second >> 6) & 1 == 0 { "08" } else if (second >> 5) & 1 == 1 { "12" } else { "10" }
+    "av01.${first >> 5}.$pad$level$tier.$depth"
+}
+
+/// Hexadecimal without leading zeros, as codec names want it.
+fn short_hex(x: u64) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..4 { bytes.push(((x >> (24 - i * 8)) & 255).to_u8()) }
+    let text = std.text.upper(std.text.to_hex(bytes))
+    let from: u64 = 0
+    while from < 7 && text.byte(from) == 48 { from = from + 1 }
+    text[from..8].clone()
+}
+
+/// Where the content of the MPEG-4 descriptor at `at` starts, once its tag is checked.
+fn descriptor(d: [u8], at: u64, tag: u64) -> u64 fails { Unsupported } {
+    if byte(d, at)? != tag { fail malformed() }
+    let p = at + 1
+    while byte(d, p)? >= 128 { p = p + 1 }
+    p + 1
+}
+
+fn begin(mut out: std.bytes.Bytes, kind: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_str(kind)
+    at
+}
+
+fn finish(mut out: std.bytes.Bytes, at: u64) { out.put_u32_be(at, (out.len() - at).to_u32()) }
+
+fn copy_children(mut out: std.bytes.Bytes, d: [u8], parent: Atom, except: str) fails { Unsupported } {
+    let at = parent.body
+    while at < parent.end {
+        let a = atom(d, at, parent.end)?
+        if !is_kind(d, a, except) { out.push_bytes(d[a.at..a.end]) }
+        at = a.end
+    }
+}
+
+fn read_track(d: [u8], trak: Atom, mdia: Atom, video: bool, movie_timescale: u64) -> Track fails { Unsupported } {
+    let tkhd = need(d, trak, "tkhd")?
+    let mdhd = need(d, mdia, "mdhd")?
+    let minf = need(d, mdia, "minf")?
+    let stbl = need(d, minf, "stbl")?
+    let stsd = need(d, stbl, "stsd")?
+    let id = be32(d, tkhd.body + (if byte(d, tkhd.body)? == 1 { 20u64 } else { 12u64 }))?
+    let timescale = be32(d, mdhd.body + (if byte(d, mdhd.body)? == 1 { 20u64 } else { 12u64 }))?
+    if timescale == 0 || timescale > MAX_TIMESCALE { fail malformed() }
+    let codec = read_codec(d, stsd, video)?
+    let (lead, skip) = read_edits(d, trak, timescale, movie_timescale)?
+
+    let out = std.bytes.Bytes.new()
+    let trak_at = begin(mut out, "trak")
+    out.push_bytes(d[tkhd.at..tkhd.end])
+    let mdia_at = begin(mut out, "mdia")
+    copy_children(mut out, d, mdia, "minf")?
+    let minf_at = begin(mut out, "minf")
+    copy_children(mut out, d, minf, "stbl")?
+    let stbl_at = begin(mut out, "stbl")
+    out.push_bytes(d[stsd.at..stsd.end])
+    for kind in ["stts", "stsc", "stsz", "stco"] {
+        let at = begin(mut out, kind)
+        out.push_u64_be(0)
+        if kind == "stsz" { out.push_u32_be(0) }
+        finish(mut out, at)
+    }
+    finish(mut out, stbl_at)
+    finish(mut out, minf_at)
+    finish(mut out, mdia_at)
+    finish(mut out, trak_at)
+    Track { id: id.to_u32(), timescale, lead, skip, codec, header: out.into_vec(), samples: read_samples(d, stbl)? }
+}
+
+/// Parses a whole `moov` box.
+pub fn parse(d: [u8]) -> Movie fails { Unsupported } {
+    let moov = atom(d, 0, d.len())?
+    let mvhd = need(d, moov, "mvhd")?
+    let wide = byte(d, mvhd.body)? == 1
+    let timescale = be32(d, mvhd.body + (if wide { 20u64 } else { 12u64 }))?
+    let duration = if wide { be64(d, mvhd.body + 24)? } else { be32(d, mvhd.body + 16)? }
+    if timescale == 0 || timescale > MAX_TIMESCALE || duration > MAX_TICKS { fail malformed() }
+    let video: Option<Track> = .None
+    let audio: Option<Track> = .None
+    let at = moov.body
+    while at < moov.end {
+        let trak = atom(d, at, moov.end)?
+        at = trak.end
+        if !is_kind(d, trak, "trak") { continue }
+        let mdia = need(d, trak, "mdia")?
+        let handler = be32(d, need(d, mdia, "hdlr")?.body + 8)?
+        if handler == 1986618469 && video.is_none() {
+            video = .Some(read_track(d, trak, mdia, true, timescale)?)
+        } else if handler == 1936684398 && audio.is_none() {
+            audio = .Some(read_track(d, trak, mdia, false, timescale)?)
+        }
+    }
+    let .Some(picture) = move video else { fail Unsupported { why: .Codec } }
+    Movie { duration_ms: duration * 1000 / timescale, mvhd: d[mvhd.at..mvhd.end].to_vec(), video: move picture, audio: move audio }
+}
+
+/// Finds and parses the `moov` box of an open file, wherever it stands.
+pub fn load(file: std.os.Fd) -> Movie needs { std.sys.Fs } fails { Unsupported, std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    let at: u64 = 0
+    while at < size {
+        let head = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(file, at, 16, mut head)? < 8 { fail malformed() }
+        let length = be32(head, 0)?
+        if length == 1 { length = be64(head, 8)? } else if length == 0 { length = size - at }
+        if length < 8 || length > size - at { fail malformed() }
+        if be32(head, 4)? == 1836019574 {
+            if length > MAX_MOOV { fail Unsupported { why: .TooLarge } }
+            let moov = std.bytes.Bytes.with_capacity(length)
+            if std.sys.Fs.read_at(file, at, length, mut moov)? != length { fail malformed() }
+            let movie = parse(moov)?
+            if !fits(movie.video, size) { fail malformed() }
+            if movie.audio is .Some(a) && !fits(a, size) { fail malformed() }
+            return movie
+        }
+        at = at + length
+    }
+    fail malformed()
+}
+
+/// Whether every sample lies inside the file: a truncated copy must not be promised in full.
+fn fits(t: Track, size: u64) -> bool {
+    for s in t.samples { if s.offset + s.size.to_u64() > size { return false } }
+    true
+}
+
+pub fn content_type(m: Movie) -> str {
+    let sound = if m.audio is .Some(a) { ",${a.codec}" } else { "" }
+    "video/mp4; codecs=\"${m.video.codec}$sound\""
+}
+
+/// When sample `i` is shown, in track ticks from the start of the movie.
+fn shown_at(t: Track, i: u64) -> i64 { t.samples[i].dts.to_i64() + t.samples[i].cts + t.lead - t.skip }
+
+/// [[shown_at]] in milliseconds, rounded up so that asking for it finds the same sample.
+fn shown_ms(t: Track, i: u64) -> u64 {
+    let scale = t.timescale.to_i64()
+    ((std.num.max(shown_at(t, i), 0) * 1000 + scale - 1) / scale).to_u64()
+}
+
+/// The first sample of `t` starting at or after `ticks` of a clock running at `timescale`.
+fn first_from(t: Track, ticks: i64, timescale: u64) -> u64 {
+    let low: u64 = 0
+    let high = t.samples.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if shown_at(t, mid) * timescale.to_i64() < ticks * t.timescale.to_i64() { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn run_bytes(t: Track, from: u64, to: u64) -> u64 {
+    let sum: u64 = 0
+    for i in from..to { sum = sum + t.samples[i].size.to_u64() }
+    sum
+}
+
+fn moof_length(f: Fragment) -> u64 {
+    let video = 64 + (f.video_to - f.video_from) * 16
+    let audio = if f.audio_to > f.audio_from { 64 + (f.audio_to - f.audio_from) * 8 } else { 0u64 }
+    24 + video + audio
+}
+
+fn mdat_length(m: Movie, f: Fragment) -> u64 {
+    8 + run_bytes(m.video, f.video_from, f.video_to) + (if m.audio is .Some(a) { run_bytes(a, f.audio_from, f.audio_to) } else { 0u64 })
+}
+
+fn init_segment(m: Movie) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let ftyp = begin(mut out, "ftyp")
+    out.push_str("iso6")
+    out.push_u32_be(0)
+    out.push_str("iso6mp41")
+    finish(mut out, ftyp)
+    let moov = begin(mut out, "moov")
+    out.push_bytes(m.mvhd)
+    out.push_bytes(m.video.header)
+    if m.audio is .Some(a) { out.push_bytes(a.header) }
+    let mvex = begin(mut out, "mvex")
+    push_trex(mut out, m.video.id)
+    if m.audio is .Some(a) { push_trex(mut out, a.id) }
+    finish(mut out, mvex)
+    finish(mut out, moov)
+    out.into_vec()
+}
+
+fn push_trex(mut out: std.bytes.Bytes, id: u32) {
+    let at = begin(mut out, "trex")
+    out.push_u32_be(0)
+    out.push_u32_be(id)
+    out.push_u32_be(1)
+    for _ in 0..3 { out.push_u32_be(0) }
+    finish(mut out, at)
+}
+
+/// Cuts from the last keyframe shown at or before `at_ms` to the first one at least
+/// `PIECE_SECONDS` later. Fragments last half a second, so playback can start long before the
+/// whole piece has arrived.
+pub fn cut(m: Movie, at_ms: u64) -> Piece fails { Unsupported } {
+    let v = m.video
+    let scale = v.timescale
+    let wanted = std.num.min(at_ms, m.duration_ms).to_i64()
+    let start: Option<u64> = .None
+    for i in 0..v.samples.len() {
+        if !v.samples[i].sync { continue }
+        // The slack absorbs rounding between the clocks of an original and its light copy.
+        if start.is_some() && shown_at(v, i) * 1000 > (wanted + 5) * scale.to_i64() { break }
+        start = .Some(i)
+    }
+    let from = start ?? fail malformed()
+    let to = from + 1
+    while to < v.samples.len() && !(v.samples[to].sync && v.samples[to].dts - v.samples[from].dts >= PIECE_SECONDS * scale) { to = to + 1 }
+    if v.samples[to - 1].dts - v.samples[from].dts > MAX_PIECE_SECONDS * scale { fail Unsupported { why: .SparseKeyframes } }
+
+    let next_ms: Option<u64> = .None
+    let audio_at: u64 = 0
+    let audio_end: u64 = 0
+    if m.audio is .Some(a) {
+        audio_at = first_from(a, std.num.max(shown_at(v, from), 0), scale)
+        // Sound frames of two encodings do not line up: repeat the one that crosses the start, or
+        // changing quality here would leave a silence some browsers stop at.
+        if audio_at > 0 && shown_at(a, audio_at - 1) >= 0 { audio_at = audio_at - 1 }
+        audio_end = a.samples.len()
+    }
+    if to < v.samples.len() {
+        let shown = std.num.max(shown_at(v, to), 0)
+        next_ms = .Some(shown_ms(v, to))
+        if m.audio is .Some(a) { audio_end = std.num.max(first_from(a, shown, scale), audio_at) }
+    }
+
+    let init = init_segment(m)
+    let length = init.len()
+    let chunks: Vec<Chunk> = []
+    let delay = v.samples[from].cts + v.lead - v.skip
+    let first = from
+    while first < to {
+        let last = first + 1
+        while last < to && (v.samples[last].dts - v.samples[first].dts) * 2 < scale { last = last + 1 }
+        let audio_to = audio_end
+        if last < to && m.audio is .Some(a) {
+            audio_to = std.num.clamp(first_from(a, v.samples[last].dts.to_i64() + delay, scale), audio_at, audio_end)
+        }
+        let f = Fragment { video_from: first, video_to: last, audio_from: audio_at, audio_to }
+        let data = mdat_length(m, f)
+        if data > MAX_FRAGMENT { fail Unsupported { why: .TooLarge } }
+        length = length + moof_length(f) + data
+        chunks.push(chunk_of(m, f, data))
+        first = last
+        audio_at = audio_to
+    }
+    Piece { kind: content_type(m), duration_ms: m.duration_ms, init: move init, chunks: move chunks, length, start_ms: shown_ms(v, from), next_ms }
+}
+
+fn push_run(mut out: std.bytes.Bytes, t: Track, from: u64, to: u64, video: bool, data_offset: u64) {
+    let traf = begin(mut out, "traf")
+    let tfhd = begin(mut out, "tfhd")
+    out.push_u32_be(131072)
+    out.push_u32_be(t.id)
+    finish(mut out, tfhd)
+    let tfdt = begin(mut out, "tfdt")
+    out.push_u32_be(16777216)
+    // Decode times cannot be negative, so video keeps its skipped start in the composition offsets.
+    let decode = t.samples[from].dts.to_i64() + t.lead - (if video { 0i64 } else { t.skip })
+    out.push_u64_be(std.num.max(decode, 0).to_u64())
+    finish(mut out, tfdt)
+    let trun = begin(mut out, "trun")
+    out.push_u32_be(if video { 16777216 + 3841 } else { 769 })
+    out.push_u32_be((to - from).to_u32())
+    out.push_u32_be(data_offset.to_u32())
+    for i in from..to {
+        let s = t.samples[i]
+        out.push_u32_be(s.duration)
+        out.push_u32_be(s.size)
+        if video {
+            out.push_u32_be(if s.sync { 33554432 } else { 16842752 })
+            out.push_u32_be((s.cts - t.skip).to_u32())
+        }
+    }
+    finish(mut out, trun)
+    finish(mut out, traf)
+}
+
+/// Joins samples that touch in the file, so a chunk costs a few reads and not one per sample.
+fn push_reads(mut runs: Vec<Run>, t: Track, from: u64, to: u64) {
+    for i in from..to {
+        let s = t.samples[i]
+        let last = runs.len()
+        if last > 0 && runs[last - 1].at + runs[last - 1].length == s.offset {
+            runs[last - 1].length = runs[last - 1].length + s.size.to_u64()
+        } else if s.size > 0 { runs.push(Run { at: s.offset, length: s.size.to_u64() }) }
+    }
+}
+
+fn chunk_of(m: Movie, f: Fragment, data: u64) -> Chunk {
+    let data_at = moof_length(f) + 8
+    let out = std.bytes.Bytes.with_capacity(data_at)
+    let moof = begin(mut out, "moof")
+    let mfhd = begin(mut out, "mfhd")
+    out.push_u32_be(0)
+    out.push_u32_be((f.video_from + 1).to_u32())
+    finish(mut out, mfhd)
+    push_run(mut out, m.video, f.video_from, f.video_to, true, data_at)
+    let runs: Vec<Run> = []
+    push_reads(mut runs, m.video, f.video_from, f.video_to)
+    if m.audio is .Some(a) && f.audio_to > f.audio_from {
+        push_run(mut out, a, f.audio_from, f.audio_to, false, data_at + run_bytes(m.video, f.video_from, f.video_to))
+        push_reads(mut runs, a, f.audio_from, f.audio_to)
+    }
+    finish(mut out, moof)
+    out.push_u32_be(data.to_u32())
+    out.push_str("mdat")
+    Chunk { head: out.into_vec(), runs: move runs }
+}
+
+/// Appends `chunk` to `out`: with the other chunks and `init`, exactly the bytes [[cut]] counted.
+pub fn push_chunk(mut out: std.bytes.Bytes, file: std.os.Fd, chunk: Chunk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.push_bytes(chunk.head)
+    for run in chunk.runs {
+        if std.sys.Fs.read_at(file, run.at, run.length, mut out)? != run.length { fail std.sys.io(.UnexpectedEof, "") }
+    }
+}
+
+pub fn sample_count(m: Movie) -> u64 { m.video.samples.len() + (if m.audio is .Some(a) { a.samples.len() } else { 0u64 }) }

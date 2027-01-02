@@ -1,0 +1,196 @@
+namespace bloodyfin.library
+
+/// One way to play a video: its original file or a copy made by `bloodyfin prepare`.
+pub struct Rendition { name: str, size: u64, path: str }
+
+/// One playable video. Paths stay on the server: clients only ever see `id` and rendition names.
+pub struct Entry {
+    id: str,
+    title: str,
+    size: u64,
+    path: str,
+    /// Whether browsers may be able to play the original itself, going by its container.
+    direct: bool,
+    renditions: Vec<Rendition>,
+    place: bloodyfin.series.Place,
+    /// A picture from the video, empty until `bloodyfin prepare` makes one.
+    still: str,
+}
+
+@derive(std.Json)
+pub struct ItemRendition { name: str, size: u64 }
+
+/// The public shape of an [[Entry]] in `GET /api/library`.
+@derive(std.Json)
+pub struct Item {
+    id: str,
+    /// The file's name. Players tell what they saved by it, so it never changes to a nicer one.
+    title: str,
+    size: u64,
+    direct: bool,
+    renditions: Vec<ItemRendition>,
+    /// The title in the video's `.nfo`, or empty.
+    name: str,
+    show: str,
+    season: u64,
+    season_name: str,
+    episode: u64,
+    still: bool,
+}
+
+/// A folder of renditions, such as `540` or `720-hevc`.
+struct Shelf { name: str, path: str }
+
+const DIRECT: [str; 3] = [".mp4", ".m4v", ".mov"]
+/// Containers browsers cannot open: listed once they have a rendition.
+const CONVERTED: [str; 6] = [".mkv", ".webm", ".avi", ".ts", ".wmv", ".mpg"]
+
+fn has_suffix(name: str, suffixes: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for s in suffixes { if lower.len() > s.len() && lower.ends_with(s) { return true } }
+    false
+}
+
+pub fn is_direct(name: str) -> bool { has_suffix(name, DIRECT) }
+
+pub fn is_media(name: str) -> bool { !name.starts_with(".") && (is_direct(name) || has_suffix(name, CONVERTED)) }
+
+/// Where the rendition of a video at `relative` lives inside its folder: always an MP4.
+pub fn rendition_file(relative: str) -> str {
+    if has_suffix(relative, [".mp4", ".m4v"]) { relative.clone() } else { "$relative.mp4" }
+}
+
+/// Where the still of a video at `relative` lives inside the renditions directory.
+pub fn still_file(relative: str) -> str { "stills/$relative.jpg" }
+
+/// The height a rendition folder is for, `.None` for any other folder.
+pub fn rendition_height(name: str) -> Option<u64> {
+    let digits = if name.ends_with("-hevc") { name[0..name.len() - 5].clone() } else { name.clone() }
+    if digits.is_empty() || digits.len() > 4 { return .None }
+    for i in 0..digits.len() { if digits.byte(i) < 48 || digits.byte(i) > 57 { return .None } }
+    .Some(std.num.parse_u64(digits) ?? return .None)
+}
+
+/// Stable across restarts and moves of the media root: 128 bits of the relative path's BLAKE3.
+pub fn id_of(relative: str) -> str {
+    let digest = std.hash.blake3(relative)
+    std.text.to_hex(digest[0..16].to_vec())
+}
+
+fn title_of(name: str) -> str {
+    let dot = name.len()
+    while dot > 1 && name.byte(dot - 1) != 46 { dot = dot - 1 }
+    name[0..dot - 1].clone()
+}
+
+/// Every media file under `root`, nested directories included, ordered by relative path, with the
+/// renditions found under `renditions`. Symbolic links inside `root` are skipped, so nothing
+/// outside it is ever listed. A directory that cannot be read is reported on stderr and left out.
+pub fn scan(root: str, renditions: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let shelves: Vec<Shelf> = []
+    let folders = try { std.sys.Fs.list(renditions)? } catch { std.sys.IoError { .. } => [] }
+    for folder in folders {
+        if rendition_height(folder.name).is_none() { continue }
+        // The folder itself may be a link to another disk.
+        let path = std.sys.Fs.resolve(std.path.join(renditions, folder.name)) ?? continue
+        shelves.push(Shelf { name: folder.name.clone(), path })
+    }
+    let found: Vec<Entry> = []
+    let start = bloodyfin.series.Folder { show: "", season: 0, season_name: "" }
+    visit(Roots { media: root.clone(), renditions: std.sys.Fs.resolve(renditions) ?? renditions.clone(), shelves }, "", start, std.sys.Fs.list(root)?, mut found)
+    found.sort_by { (a: Entry, b: Entry) -> Ordering => std.text.cmp(a.path, b.path) }
+    found
+}
+
+struct Roots { media: str, renditions: str, shelves: Vec<Shelf> }
+
+/// The text of the file `name` when it is one of `items`, empty otherwise.
+fn note(dir: str, name: str, items: Vec<std.sys.DirEntry>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    for item in items {
+        if item.name == name && item.kind == .File {
+            return try { std.sys.Fs.read(std.path.join(dir, name))?.to_str()?.clone() } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bloodyfin: skipped unreadable notes ${std.path.join(dir, name)}")
+                    ""
+                },
+            }
+        }
+    }
+    ""
+}
+
+fn visit(roots: Roots, below: str, above: bloodyfin.series.Folder, items: Vec<std.sys.DirEntry>, mut found: Vec<Entry>) needs { std.sys.Fs, std.sys.Stdio } {
+    let root = roots.media
+    let dir = std.path.join(root, below)
+    let here = bloodyfin.series.folder(above, note(dir, "tvshow.nfo", items), note(dir, "season.nfo", items))
+    for item in items {
+        if item.name.starts_with(".") { continue }
+        let relative = std.path.join(below, item.name)
+        let path = std.path.join(root, relative)
+        match item.kind {
+            .Dir => {
+                try { visit(roots, relative, here, std.sys.Fs.list(path)?, mut found) } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodyfin: skipped unreadable directory $path"),
+                }
+            },
+            .File => {
+                if is_media(item.name) {
+                    try {
+                        let size = std.sys.Fs.stat(path)?.len
+                        let renditions = renditions_of(relative, roots.shelves)
+                        let direct = is_direct(item.name)
+                        if direct || !renditions.is_empty() {
+                            let title = title_of(item.name)
+                            let place = bloodyfin.series.place(title, note(dir, "$title.nfo", items), here)
+                            let still = std.path.join(roots.renditions, still_file(relative))
+                            let still = if std.sys.Fs.exists(still) ?? false { still } else { "" }
+                            found.push(Entry { id: id_of(relative), title, size, path: path.clone(), direct, renditions, place, still })
+                        }
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodyfin: skipped unreadable file $path"),
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn renditions_of(relative: str, shelves: Vec<Shelf>) -> Vec<Rendition> needs { std.sys.Fs } {
+    let found: Vec<Rendition> = []
+    for shelf in shelves {
+        let path = std.path.join(shelf.path, rendition_file(relative))
+        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+        if size > 0 { found.push(Rendition { name: shelf.name.clone(), size, path }) }
+    }
+    found
+}
+
+pub fn to_json(entries: Vec<Entry>) -> str {
+    let items: Vec<Item> = []
+    for e in entries {
+        let renditions = [ItemRendition { name: r.name.clone(), size: r.size } for r in e.renditions]
+        items.push(Item {
+            id: e.id.clone(), title: e.title.clone(), size: e.size, direct: e.direct, renditions,
+            name: e.place.name.clone(), show: e.place.show.clone(), season: e.place.season,
+            season_name: e.place.season_name.clone(), episode: e.place.episode, still: !e.still.is_empty(),
+        })
+    }
+    std.json.encode(items)
+}
+
+/// The file behind `id`: the original for the name `original`, a rendition for its own name.
+pub fn path_of(entries: Vec<Entry>, id: str, name: str) -> Option<str> {
+    for e in entries {
+        if e.id != id { continue }
+        if name == "original" { return .Some(e.path.clone()) }
+        for r in e.renditions { if r.name == name { return .Some(r.path.clone()) } }
+    }
+    .None
+}
+
+/// The still of the video `id`.
+pub fn still_of(entries: Vec<Entry>, id: str) -> Option<str> {
+    for e in entries { if e.id == id && !e.still.is_empty() { return .Some(e.still.clone()) } }
+    .None
+}

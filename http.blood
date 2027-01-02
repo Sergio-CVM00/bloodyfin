@@ -1,0 +1,113 @@
+namespace bloodyfin.http
+
+/// The parts of an HTTP/1.x request head this server acts on.
+pub struct Request {
+    method: str,
+    path: str,
+    host: Option<str>,
+    login: Option<str>,
+    forwarded: bool,
+    range: Option<str>,
+    if_range: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadRequest { at_line: u64 }
+
+/// Which bytes of a file a request asks for. `Part` is inclusive at both ends.
+@derive(Copy, Eq, Show)
+pub enum Selection {
+    Whole,
+    Part { first: u64, last: u64 },
+    Unsatisfiable,
+}
+
+pub fn parse_request(head: str) -> Request fails { BadRequest } {
+    let lines = head.split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") || !parts[1].starts_with("/") {
+        fail BadRequest { at_line: 0 }
+    }
+    let req = Request {
+        method: parts[0].clone(),
+        path: parts[1].split("?")[0].clone(),
+        host: .None,
+        login: .None,
+        forwarded: false,
+        range: .None,
+        if_range: false,
+    }
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? fail BadRequest { at_line: i }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "host" {
+            if req.host is .Some(_) { fail BadRequest { at_line: i } }
+            req.host = .Some(value)
+        } else if name == "tailscale-user-login" {
+            if req.login is .Some(_) { fail BadRequest { at_line: i } }
+            req.login = .Some(value)
+        } else if name.starts_with("x-forwarded-") {
+            req.forwarded = true
+        } else if name == "range" {
+            req.range = .Some(value)
+        } else if name == "if-range" {
+            req.if_range = true
+        }
+    }
+    req
+}
+
+/// Only loopback names, so a web page cannot reach the library by rebinding its own DNS name.
+pub fn is_local_host(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host.split(":")[0])
+    name == "127.0.0.1" || name == "localhost"
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    !s.is_empty()
+}
+
+/// `s` holds digits only, so the one failure left is a number past `u64`: treat it as the largest.
+fn saturating(s: str) -> u64 { std.num.parse_u64(s) ?? std.u64.MAX }
+
+/// Resolves a `Range` value against a file of `size` bytes. Other units and lists of ranges may
+/// be answered with the whole file (RFC 9110, 14.2); a malformed `bytes` range is refused.
+pub fn select_range(value: str, size: u64) -> Selection {
+    if !std.text.ascii_lower_str(value).starts_with("bytes=") { return .Whole }
+    let spec = value[6..value.len()].trim()
+    if spec.contains(",") { return .Whole }
+    let ends = spec.split("-")
+    if ends.len() != 2 || size == 0 { return .Unsatisfiable }
+    let from = ends[0]
+    let to = ends[1]
+    if from.is_empty() {
+        if !all_digits(to) { return .Unsatisfiable }
+        let count = saturating(to)
+        if count == 0 { return .Unsatisfiable }
+        return .Part { first: size - std.num.min(count, size), last: size - 1 }
+    }
+    if !all_digits(from) || !(to.is_empty() || all_digits(to)) { return .Unsatisfiable }
+    let first = saturating(from)
+    let last = if to.is_empty() { size - 1 } else { saturating(to) }
+    if first >= size || last < first { return .Unsatisfiable }
+    .Part { first, last: std.num.min(last, size - 1) }
+}
+
+/// A complete response head. `extra` holds whole header lines, each ending in CRLF.
+pub fn response_head(status: str, content_type: str, length: u64, extra: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $length\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n$extra\r\n"
+}
+
+/// Trust Serve identity headers only on the loopback-bound listener.
+pub fn allows(req: Request, host: str, login: str) -> bool {
+    let actual = req.host.clone().unwrap_or("")
+    if is_local_host(actual) && !req.forwarded && req.login is .None { return true }
+    !host.is_empty() && !login.is_empty() && actual == host && req.login.clone().unwrap_or("") == login
+}

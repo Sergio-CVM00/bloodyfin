@@ -1,0 +1,9 @@
+[Unit]
+Description=Make the missing Bloodyfin renditions
+
+[Service]
+Type=oneshot
+Environment=BLOODYFIN_MEDIA=%h/Videos BLOODYFIN_RENDITIONS=%h/services/bloodyfin/renditions
+ExecStart=%h/services/bloodyfin/current/bloodyfin prepare %h/Videos %h/services/bloodyfin/renditions --tools %h/services/bloodyfin/current/deploy/jellyfin
+Nice=10
+IOSchedulingClass=idle

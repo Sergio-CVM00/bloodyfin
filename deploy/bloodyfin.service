@@ -1,0 +1,21 @@
+[Unit]
+Description=Bloodyfin private video library
+After=network.target
+
+[Service]
+# current/ holds the binary and web/, and may hold viewer.txt. Change the media directory to yours.
+WorkingDirectory=%h/services/bloodyfin/current
+ExecStart=%h/services/bloodyfin/current/bloodyfin %h/Videos 8787 --renditions %h/services/bloodyfin/renditions
+# Gives large buffers back to the system: 95 MB at most instead of 440 with 24 viewers at once.
+Environment=MALLOC_MMAP_THRESHOLD_=262144
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+MemoryMax=512M
+# Under 256 the server uses fewer workers: one for every 8 threads.
+TasksMax=256
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,50 @@
+namespace bloodyfin.http
+
+test "ranges select inclusive spans" {
+    assert select_range("bytes=0-0", 100) == Selection.Part { first: 0, last: 0 }
+    assert select_range("bytes=10-19", 100) == Selection.Part { first: 10, last: 19 }
+    assert select_range("bytes=90-", 100) == Selection.Part { first: 90, last: 99 }
+    assert select_range("bytes=90-500", 100) == Selection.Part { first: 90, last: 99 }
+    assert select_range("bytes=-10", 100) == Selection.Part { first: 90, last: 99 }
+    assert select_range("bytes=-500", 100) == Selection.Part { first: 0, last: 99 }
+    assert select_range("bytes=5-99999999999999999999999", 100) == Selection.Part { first: 5, last: 99 }
+}
+
+test "bad ranges are unsatisfiable" {
+    for bad in ["bytes=100-", "bytes=20-10", "bytes=-0", "bytes=-", "bytes=", "bytes=a-b", "bytes=+1-2", "bytes=1-2-3", "bytes=99999999999999999999999-"] {
+        assert select_range(bad, 100) == Selection.Unsatisfiable
+    }
+    assert select_range("bytes=0-", 0) == Selection.Unsatisfiable
+}
+
+test "other units and range lists get the whole file" {
+    assert select_range("items=0-1", 100) == Selection.Whole
+    assert select_range("bytes=0-1,5-6", 100) == Selection.Whole
+}
+
+test "parses a request head" {
+    let r = parse_request("GET /media/ab?x=1 HTTP/1.1\r\nHost: localhost:8787\r\nRANGE:  bytes=0-1 ")?
+    assert r.method == "GET"
+    assert r.path == "/media/ab"
+    assert is_local_host(r.host.unwrap_or(""))
+    assert r.range.unwrap_or("") == "bytes=0-1"
+    assert !is_local_host("evil.example:8787")
+}
+
+test "refuses malformed heads" {
+    for bad in ["", "GET /", "GET x HTTP/1.1", "GET / SPDY/3", "GET / HTTP/1.1\r\nnocolon"] {
+        let refused = try { let _ = parse_request(bad)?; false } catch { BadRequest { .. } => true }
+        assert refused
+    }
+}
+
+test "remote requests require exact configured host and Serve identity" {
+    let remote = parse_request("GET / HTTP/1.1\r\nHost: box.example:8787\r\nTailscale-User-Login: owner@example.org")?
+    assert allows(remote, "box.example:8787", "owner@example.org")
+    assert !allows(remote, "box.example:8787", "different@example.org")
+    assert !allows(remote, "other.example:8787", "owner@example.org")
+    let anonymous = parse_request("GET / HTTP/1.1\r\nHost: box.example:8787")?
+    assert !allows(anonymous, "box.example:8787", "owner@example.org")
+    let forwarded = parse_request("GET / HTTP/1.1\r\nHost: localhost:8787\r\nX-Forwarded-For: 100.64.1.1")?
+    assert !allows(forwarded, "box.example:8787", "owner@example.org")
+}

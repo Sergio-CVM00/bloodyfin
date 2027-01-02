@@ -1,0 +1,103 @@
+namespace bloodyfin.mp4
+
+// fixture.mp4: 20 s of 64x48 H.264 at 24 fps with B-frames, a keyframe every 2.5 s, and AAC.
+
+/// moof(8) mfhd(16) traf(8) tfhd(16) tfdt(20) trun(8) flags(4): where the first `trun` counts its samples.
+const FIRST_TRUN_COUNT: u64 = 80
+
+fn parse_file(path: str) -> Movie needs { std.sys.Fs } fails { Unsupported, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    load(file)?
+}
+
+fn piece_bytes(at_ms: u64) -> (Vec<u8>, Piece) needs { std.sys.Fs } fails { Unsupported, std.sys.IoError } {
+    let file = std.sys.Fs.open("fixture.mp4", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let movie = load(file)?
+    let piece = cut(movie, at_ms)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(piece.init)
+    for chunk in piece.chunks { push_chunk(mut out, file, chunk)? }
+    (out.into_vec(), move piece)
+}
+
+test "pieces chain from keyframe to keyframe and match their promised length" {
+    provide { std.sys.Host } {
+        let at: Option<u64> = .Some(0)
+        let starts: Vec<u64> = []
+        let frames: u64 = 0
+        while at is .Some(ms) {
+            starts.push(ms)
+            let (bytes, piece) = piece_bytes(ms)?
+            assert bytes.len() == piece.length
+            for c in piece.chunks { frames = frames + be32(c.head, FIRST_TRUN_COUNT)? }
+            at = piece.next_ms
+        }
+        assert starts == [0u64, 10000, 20000] || starts == [0u64, 10000]
+        assert frames == 480
+    }
+}
+
+test "a seek lands on the keyframe before it" {
+    provide { std.sys.Host } {
+        let (_, piece) = piece_bytes(6100)?
+        // `mfhd` numbers a fragment by its first frame, counted from one.
+        assert be32(piece.chunks[0].head, 20)? == 121
+        assert piece.start_ms == 5000
+        // Frame 216 of the 1024-sample AAC frames is the one playing at 5 s, once the encoder delay is skipped.
+        let movie = parse_file("fixture.mp4")?
+        let audio = movie.audio ?? fail malformed()
+        assert piece.chunks[0].runs.len() > 0
+        let audio_time_at = 24 + 64 + (be32(piece.chunks[0].head, FIRST_TRUN_COUNT)?) * 16 + 8 + 16 + 12
+        assert be64(piece.chunks[0].head, audio_time_at)?.to_i64() == audio.samples[216].dts.to_i64() + audio.lead - audio.skip
+        let (_, last) = piece_bytes(std.u64.MAX)?
+        assert last.next_ms.is_none()
+    }
+}
+
+test "names the codecs" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.open("fixture.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let kind = content_type(load(file)?)
+        assert kind.starts_with("video/mp4; codecs=\"avc1.64")
+        assert kind.ends_with(",mp4a.40.2\"")
+        // Main 10 at level 1 and AV1 Main at 8 bits, both without sound.
+        assert content_type(parse_file("fixture-hevc.mp4")?).starts_with("video/mp4; codecs=\"hvc1.2.4.L30.")
+        assert content_type(parse_file("fixture-av1.mp4")?) == "video/mp4; codecs=\"av01.0.00M.08\""
+    }
+}
+
+test "damaged indexes are refused or cut, never trap" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("fixture.mp4")?
+        let moov = find(whole, 0, whole.len(), "moov")? ?? fail malformed()
+        let good = whole[moov.at..moov.end].to_vec()
+        let survived: u64 = 0
+        for i in 0..good.len() {
+            for flip in [255u8, 128u8, 1u8] {
+                let bad = good.clone()
+                bad[i] = bad[i] ^ flip
+                let ok = try { let _ = cut(parse(bad)?, 5000)?; true } catch { Unsupported { .. } => false }
+                if ok { survived = survived + 1 }
+            }
+            let short = try { let _ = parse(good[0..i])?; true } catch { Unsupported { .. } => false }
+            assert !short
+        }
+        assert survived > 0
+    }
+}
+
+test "a truncated file is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyfin")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let whole = std.sys.Fs.read("fixture.mp4")?
+        std.sys.Fs.write(tmp.join("cut.mp4"), whole[0..whole.len() - 1].to_vec())?
+        let file = std.sys.Fs.open(tmp.join("cut.mp4"), .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let refused = try { let _ = load(file)?; false } catch { Unsupported { .. } => true, _ => ? }
+        assert refused
+    }
+}

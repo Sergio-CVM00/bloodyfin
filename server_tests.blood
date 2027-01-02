@@ -1,0 +1,119 @@
+namespace bloodyfin.server
+
+/// Sends `request` through a real loopback socket to [[handle]] and returns the whole response.
+fn exchange(request: str, state: State) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let local = std.sys.Ipv4Addr.LOCALHOST
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: local, port: 0 }, .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: local, port }, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, request)?
+    // The request already waits in the socket buffer and the replies here are small, so no second task is needed.
+    handle(std.sys.Net.accept(listener)?, state)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(client, mut got)? > 0 { }
+    got.to_str()?
+}
+
+test "library, ranges and refusals over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyfin")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/media/a/b")?
+        std.sys.write_text("$root/media/one.mp4", "0123456789")?
+        std.sys.write_text("$root/media/a/b/Two \"q\".M4V", "abc")?
+        std.sys.write_text("$root/media/notes.txt", "no")?
+        std.sys.write_text("$root/secret.mp4", "secret")?
+        std.sys.Fs.symlink("$root/secret.mp4", "$root/media/link.mp4")?
+        let media = "$root/media"
+        std.sys.write_text("$media/film.mkv", "x")?
+        let state = open_state(media, "$root/renditions")?
+        defer close_state(move state)
+
+        let one = bloodyfin.library.id_of("one.mp4")
+        let two = bloodyfin.library.id_of("a/b/Two \"q\".M4V")
+        let listing = exchange("GET /api/library HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert listing.ends_with("\r\n\r\n[{\"id\":\"$two\",\"title\":\"Two \\\"q\\\"\",\"size\":3,\"direct\":true,\"renditions\":[],\"name\":\"\",\"show\":\"\",\"season\":0,\"season_name\":\"\",\"episode\":0,\"still\":false},{\"id\":\"$one\",\"title\":\"one\",\"size\":10,\"direct\":true,\"renditions\":[],\"name\":\"\",\"show\":\"\",\"season\":0,\"season_name\":\"\",\"episode\":0,\"still\":false}]")
+
+        let part = exchange("GET /media/$one HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-4\r\n\r\n", state)?
+        assert part.starts_with("HTTP/1.1 206 ")
+        assert part.contains("Content-Range: bytes 2-4/10\r\n")
+        assert part.ends_with("\r\n\r\n234")
+
+        let whole = exchange("GET /media/$one HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert whole.starts_with("HTTP/1.1 200 ")
+        assert whole.ends_with("\r\n\r\n0123456789")
+
+        let head = exchange("HEAD /media/$one HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert head.contains("Content-Length: 10\r\n") && head.ends_with("\r\n\r\n")
+
+        let beyond = exchange("GET /media/$one HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10-\r\n\r\n", state)?
+        assert beyond.starts_with("HTTP/1.1 416 ")
+        assert beyond.contains("Content-Range: bytes */10\r\n")
+
+        // "one.mp4" is not a real movie: the player falls back to /media/.
+        assert exchange("GET /stream/$one/original/0 HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 415 ")
+        assert exchange("GET /stream/$one/original/x HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 400 ")
+        assert exchange("GET /stream/nope/original/0 HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 404 ")
+        std.sys.Fs.write("$media/clip.mp4", std.sys.Fs.read("fixture.mp4")?)?
+        let clip = bloodyfin.library.id_of("clip.mp4")
+        let _ = exchange("GET /api/library HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        let piece = exchange("HEAD /stream/$clip/original/0 HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert piece.starts_with("HTTP/1.1 200 ")
+        assert piece.contains("X-Next: 10000\r\n") && piece.contains("X-Duration: 20000\r\n")
+
+// Copies appear under their folder's name. A film browsers cannot open is listed once it has one.
+        for name in ["360", "720-hevc", "notes"] { std.sys.Fs.make_dir_all("$root/renditions/$name")? }
+        std.sys.Fs.write("$root/renditions/360/clip.mp4", std.sys.Fs.read("fixture.mp4")?)?
+        std.sys.Fs.write("$root/renditions/notes/clip.mp4", std.sys.Fs.read("fixture.mp4")?)?
+        std.sys.Fs.write("$root/renditions/720-hevc/film.mkv.mp4", std.sys.Fs.read("fixture.mp4")?)?
+        let film = bloodyfin.library.id_of("film.mkv")
+        assert !listing.contains(film)
+        let full = exchange("GET /api/library HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert full.contains("\"id\":\"$film\",\"title\":\"film\",\"size\":1,\"direct\":false,\"renditions\":[{\"name\":\"720-hevc\",\"size\":68985}]")
+        for (path, status) in [("$clip/360/0", "200"), ("$clip/720-hevc/0", "404"), ("$clip/notes/0", "404"), ("$film/720-hevc/9000", "200"), ("$film/original/0", "415")] {
+            // Asked twice: from the file, then from the index kept in memory.
+            for _ in 0..2 { assert exchange("HEAD /stream/$path HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 $status ") }
+        }
+        // A replaced copy is read again, not served from the old index.
+        std.sys.write_text("$root/renditions/360/clip.mp4", "short")?
+        assert exchange("HEAD /stream/$clip/360/0 HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 415 ")
+        assert exchange("HEAD /media/$film/720-hevc HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.contains("Content-Length: 68985\r\n")
+        for path in ["/", "/sw.js", "/icon.png", "/manifest.webmanifest"] {
+            assert exchange("HEAD $path HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 200 ")
+        }
+        // A series, with its notes and a still.
+        std.sys.Fs.make_dir_all("$media/Salt/Season 2")?
+        std.sys.write_text("$media/Salt/tvshow.nfo", "<tvshow><title>Salt</title></tvshow>")?
+        std.sys.write_text("$media/Salt/Season 2/season.nfo", "<season><title>The Reef</title><seasonnumber>2</seasonnumber></season>")?
+        std.sys.write_text("$media/Salt/Season 2/Salt - S02E07.nfo", "<episodedetails><title>Low tide</title><season>2</season><episode>7</episode></episodedetails>")?
+        std.sys.write_text("$media/Salt/Season 2/Salt - S02E07.mp4", "x")?
+        std.sys.Fs.make_dir_all("$root/renditions/stills/Salt/Season 2")?
+        std.sys.write_text("$root/renditions/stills/Salt/Season 2/Salt - S02E07.mp4.jpg", "jpeg")?
+        let series = exchange("GET /api/library HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert series.contains("\"title\":\"Salt - S02E07\",\"size\":1,\"direct\":true,\"renditions\":[],\"name\":\"Low tide\",\"show\":\"Salt\",\"season\":2,\"season_name\":\"The Reef\",\"episode\":7,\"still\":true}")
+        let still = exchange("GET /still/${bloodyfin.library.id_of("Salt/Season 2/Salt - S02E07.mp4")} HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?
+        assert still.contains("Content-Type: image/jpeg\r\n") && still.contains("max-age=86400\r\n") && still.ends_with("\r\n\r\njpeg")
+        assert exchange("GET /still/$clip HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 404 ")
+
+        assert exchange("GET /report/1/200/60000/0/0/9000/8/1 HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 200 ")
+        for bad in ["/report/1/2", "/report/1/2/3/4/5/6/7/x", "/report/"] {
+            assert exchange("GET $bad HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 400 ")
+        }
+
+        for path in ["/media/../secret.mp4", "/media/..%2Fsecret.mp4", "/media/one.mp4", "/media/", "/secret.mp4"] {
+            assert exchange("GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 404 ")
+        }
+        assert exchange("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 405 ")
+        assert exchange("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", state)?.starts_with("HTTP/1.1 403 ")
+        assert exchange("GET / HTTP/1.1\r\n\r\n", state)?.starts_with("HTTP/1.1 403 ")
+        assert exchange("nonsense\r\n\r\n", state)?.starts_with("HTTP/1.1 400 ")
+
+        // A listed file swapped for a link after the scan is refused.
+        std.sys.Fs.remove("$media/one.mp4")?
+        std.sys.Fs.symlink("$root/secret.mp4", "$media/one.mp4")?
+        assert exchange("GET /media/$one HTTP/1.1\r\nHost: localhost\r\n\r\n", state)?.starts_with("HTTP/1.1 404 ")
+    }
+}

@@ -1,0 +1,2 @@
+#!/bin/bash
+BLOODYFIN_TOOL=ffprobe exec "$(dirname "$0")/ffmpeg" "$@"

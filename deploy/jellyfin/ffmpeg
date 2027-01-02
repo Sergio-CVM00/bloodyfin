@@ -1,0 +1,14 @@
+#!/bin/bash
+# ffmpeg and ffprobe from the Jellyfin image, which brings the Intel drivers many distributions leave out.
+# Use it with `bloodyfin prepare --tools deploy/jellyfin`. Paths mean the same inside and outside.
+set -eu
+: "${BLOODYFIN_MEDIA:?set it to the media directory}" "${BLOODYFIN_RENDITIONS:?set it to the renditions directory}"
+renditions=$(realpath "$BLOODYFIN_RENDITIONS")
+mounts=(-v "$BLOODYFIN_MEDIA:$BLOODYFIN_MEDIA:ro" -v "$renditions:$renditions")
+# A rendition folder may be a link to another place.
+for folder in "$renditions"/*; do
+  [[ -L $folder ]] && real=$(realpath "$folder") && mounts+=(-v "$real:$real" -v "$real:$folder")
+done
+device=(); [[ -e /dev/dri/renderD128 ]] && device=(--device /dev/dri/renderD128)
+exec docker run --rm --network none --pull never --cpus "${BLOODYFIN_CPUS:-2}" "${device[@]}" "${mounts[@]}" \
+  --entrypoint "/usr/lib/jellyfin-ffmpeg/${BLOODYFIN_TOOL:-ffmpeg}" "${BLOODYFIN_IMAGE:-ghcr.io/jellyfin/jellyfin:12.4}" "$@"

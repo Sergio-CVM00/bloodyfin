@@ -1,0 +1,90 @@
+namespace bloodyfin.series
+
+/// What a directory says about the episodes in it, its own or taken from the one above.
+pub struct Folder { show: str, season: u64, season_name: str }
+
+/// Where a video belongs. `show` is empty when it is not an episode.
+pub struct Place { name: str, show: str, season: u64, season_name: str, episode: u64 }
+
+/// The text of the first `<name>` in one of the `.nfo` files Jellyfin and Kodi keep beside the videos.
+pub fn tag(xml: str, name: str) -> str {
+    let open = "<$name>"
+    let from = (xml.find(open) ?? return "") + open.len()
+    let to = xml.find_from("</$name>", from) ?? return ""
+    let text = xml[from..to].trim().clone()
+    if text.starts_with("<![CDATA[") && text.ends_with("]]>") { return text[9..text.len() - 3].trim().clone() }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+fn number(xml: str, name: str) -> Option<u64> { .Some(std.num.parse_u64(tag(xml, name)) ?? return .None) }
+
+/// The folder `below`, given its `tvshow.nfo` and `season.nfo`, each empty when missing.
+pub fn folder(above: Folder, tvshow: str, season: str) -> Folder {
+    let show = tag(tvshow, "title")
+    Folder {
+        show: if show.is_empty() { above.show.clone() } else { show },
+        season: number(season, "seasonnumber") ?? above.season,
+        season_name: tag(season, "title"),
+    }
+}
+
+fn digits(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 && end < from + 4 { end = end + 1 }
+    end
+}
+
+/// `S25E13` in a file name: where it starts, the season and the episode.
+fn numbered(title: str) -> Option<(u64, u64, u64)> {
+    let lower = std.text.ascii_lower_str(title)
+    for at in 0..lower.len() {
+        if lower.byte(at) != 115 { continue }
+        // The letter before must not make it part of a word.
+        if at > 0 && ((lower.byte(at - 1) >= 97 && lower.byte(at - 1) <= 122) || lower.byte(at - 1) >= 128) { continue }
+        let middle = digits(lower, at + 1)
+        if middle == at + 1 || middle >= lower.len() || lower.byte(middle) != 101 { continue }
+        let end = digits(lower, middle + 1)
+        if end == middle + 1 { continue }
+        return .Some((at, std.num.parse_u64(lower[at + 1..middle]) ?? continue, std.num.parse_u64(lower[middle + 1..end]) ?? continue))
+    }
+    .None
+}
+
+fn clean(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == 32 || text.byte(end - 1) == 45 || text.byte(end - 1) == 46 || text.byte(end - 1) == 95) { end = end - 1 }
+    text[0..end].trim().clone()
+}
+
+/// Where the video called `title` belongs, from its `nfo` (empty when missing), its folder and its own name.
+pub fn place(title: str, nfo: str, here: Folder) -> Place {
+    let name = tag(nfo, "title")
+    let known = numbered(title)
+    let (at, season, episode) = known ?? (0u64, here.season, 0u64)
+    let episode = number(nfo, "episode") ?? episode
+    let show = if !here.show.is_empty() { here.show.clone() } else { clean(title[0..at]) }
+    if episode == 0 || show.is_empty() { return Place { name, show: "", season: 0, season_name: "", episode: 0 } }
+    let season = number(nfo, "season") ?? season
+    Place { name, show, season, season_name: if season == here.season { here.season_name.clone() } else { "" }, episode }
+}
+
+test "episodes from their files" {
+    let none = Folder { show: "", season: 0, season_name: "" }
+    let show = folder(none, "<tvshow><title>Salt &amp; Bone</title></tvshow>", "")
+    let season = folder(show, "", "<season><title>The Reef</title><seasonnumber>2</seasonnumber></season>")
+    let p = place("Salt - S02E07", "<episodedetails>\n<title> Low <tide </title><season>2</season><episode>7</episode></episodedetails>", season)
+    assert p.show == "Salt & Bone" && p.season == 2 && p.season_name == "The Reef" && p.episode == 7 && p.name == "Low <tide"
+    // Another season's file in this folder does not take this folder's name.
+    let stray = place("Salt - S03E01", "", season)
+    assert stray.season == 3 && stray.season_name.is_empty() && stray.episode == 1 && stray.name.is_empty()
+}
+
+test "episodes from their names alone" {
+    let none = Folder { show: "", season: 0, season_name: "" }
+    let p = place("Night.Swim.s1e12.720p", "", none)
+    assert p.show == "Night.Swim" && p.season == 1 && p.episode == 12
+    for film in ["Jaws", "S1", "Class3e4", "sE1", "S01E", "", "s99999e1", "S01E02"] { assert place(film, "", none).show.is_empty() }
+    let titled = place("Jaws", "<movie><title><![CDATA[Jaws & co]]></title></movie>", none)
+    assert titled.name == "Jaws & co" && titled.show.is_empty()
+    for bad in ["", "<title>", "</title><title>", "<title></title>"] { assert tag(bad, "title").is_empty() }
+}

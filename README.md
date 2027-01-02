@@ -4,7 +4,9 @@
 
 ### A video server for small machines and unreliable connections
 
-Written in [Blood](https://blood-lang.org). Watch your own videos in a browser.
+[![Written in Blood](https://img.shields.io/badge/Written%20in-Blood-cf1020?style=for-the-badge)](https://blood-lang.org)
+
+Watch your own videos in a browser.
 
 [Get started](#get-started) · [CPU and RAM](#against-jellyfin) · [How Blood handles video](#how-blood-handles-video) · [Bad networks](#bad-networks) · [On your phone](#on-your-phone)
 
